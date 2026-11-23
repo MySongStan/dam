@@ -1,0 +1,30 @@
+18:20:59 [vite] (client) Re-optimizing dependencies because lockfile has changed
+
+  VITE v6.4.6  ready in 2527 ms
+
+  ➜  Local:   http://localhost:5173/
+  ➜  Network: use --host to expose
+18:24:54 [vite] (client) ✨ new dependencies optimized: three/addons/loaders/DRACOLoader.js, three/addons/loaders/KTX2Loader.js, three/addons/libs/meshopt_decoder.module.js
+18:24:54 [vite] (client) ✨ optimized dependencies changed. reloading
+18:48:02 [vite] (client) hmr update /src/components/WebGpuScene.vue, /src/components/WebGpuScene.vue?vue&type=style&index=0&scoped=c5c672de&lang.css
+18:48:02 [vite] (client) ✨ new dependencies optimized: three/addons/objects/SkyMesh.js
+18:48:03 [vite] (client) ✨ optimized dependencies changed. reloading
+18:55:33 [vite] (client) hmr update /src/components/WebGpuScene.vue
+18:55:33 [vite] (client) hmr update /src/components/WebGpuScene.vue
+19:01:01 [vite] (client) hmr update /src/components/WebGpuScene.vue
+09:48:05 [vite] (client) hmr update /src/components/WebGpuScene.vue
+09:48:05 [vite] (client) hmr update /src/components/WebGpuScene.vue
+09:48:16 [vite] (client) hmr update /src/components/WebGpuScene.vue
+09:48:16 [vite] (client) hmr update /src/components/WebGpuScene.vue
+09:48:37 [vite] (client) hmr update /src/components/WebGpuScene.vue
+09:48:38 [vite] (client) ✨ new dependencies optimized: three/tsl
+09:48:38 [vite] (client) ✨ optimized dependencies changed. reloading
+10:07:45 [vite] (client) hmr update /src/components/WebGpuScene.vue
+10:08:59 [vite] (client) hmr update /src/components/WebGpuScene.vue
+10:16:25 [vite] (client) hmr update /src/components/WebGpuScene.vue
+10:16:47 [vite] (client) hmr update /src/components/WebGpuScene.vue
+10:16:47 [vite] (client) hmr update /src/components/WebGpuScene.vue
+10:16:47 [vite] (client) hmr update /src/components/WebGpuScene.vue
+10:16:58 [vite] (client) hmr update /src/components/WebGpuScene.vue
+10:23:37 [vite] (client) ✨ new dependencies optimized: three/addons/lights/SunLight.js, three/addons/lights/SunLightNode.js, three/addons/objects/Water2Mesh.js
+10:23:37 [vite] (client) ✨ optimized dependencies changed. reloading

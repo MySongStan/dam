@@ -1,0 +1,623 @@
+import * as THREE from 'three/webgpu'
+import {
+  Break,
+  Fn,
+  If,
+  Loop,
+  abs,
+  attribute,
+  cameraFar,
+  cameraNear,
+  cameraPosition,
+  cameraProjectionMatrix,
+  cameraViewMatrix,
+  cameraWorldMatrix,
+  exp,
+  float,
+  fract,
+  length,
+  materialEnvIntensity,
+  max,
+  min,
+  mix,
+  modelWorldMatrix,
+  mx_noise_float,
+  normalView,
+  normalize,
+  perspectiveDepthToViewZ,
+  positionView,
+  positionViewDirection,
+  positionWorld,
+  pow,
+  reflect,
+  select,
+  smoothstep,
+  texture,
+  transformDirection,
+  uniform,
+  varying,
+  vec2,
+  vec3,
+  vec4,
+  viewportDepthTexture,
+  viewportSharedTexture
+} from 'three/tsl'
+import { MeshBVH, acceleratedRaycast } from 'three-mesh-bvh'
+
+/**
+ * Water for the river and reservoir.
+ *
+ * The source model is a set of strips laid along the channel: uv.x runs from
+ * one bank to the other, uv.y along the channel. Each strip is rebuilt here
+ * as a fine grid that carries "stream coordinates" in meters: distance across
+ * the channel and distance along it. Ripples are textured in those coordinates
+ * and scroll along the second one, so the water flows down the channel and
+ * follows its bends, and nothing ever has to be blended in and out.
+ *
+ * The surface is an ordinary lit material: the sky reflects in it, the sun
+ * glints on it and terrain shadows fall across it. It reads the scene depth
+ * to turn clear where the water is shallow, and traces its reflection through
+ * the picture already on screen to mirror the banks and hills around it.
+ */
+
+export interface ReservoirWaterOptions {
+  /** Root of the loaded water model. Its strip meshes are replaced in place. */
+  source: THREE.Object3D
+  /** Two tileable tangent-space normal maps of ripples. */
+  rippleMaps: [THREE.Texture, THREE.Texture]
+  /**
+   * Shader node for what stands between the water and the sky along a
+   * world-space direction node, clouds for one: its radiance premultiplied by
+   * its opacity in rgb, its opacity in a. It is reflected in front of the sky.
+   */
+  skyCover?: (direction: unknown) => unknown
+  renderOrder?: number
+}
+
+export interface ReservoirWaterParams {
+  /** Colour of the light scattered back out of the water. */
+  color: ReturnType<typeof uniform>
+  /** Steepness of the ripples; 0 is a mirror. */
+  rippleStrength: ReturnType<typeof uniform>
+  /** Multiplier on the size of the ripples. */
+  rippleScale: ReturnType<typeof uniform>
+  /** Distance in meters over which the water hides what is under it. */
+  clarity: ReturnType<typeof uniform>
+}
+
+export interface ReservoirWaterHandle {
+  /** The water surfaces, one per strip of the source model. */
+  meshes: THREE.Mesh[]
+  params: ReservoirWaterParams
+  /** Speed of the water along the channel, in m/s. */
+  flowSpeed: number
+  /** Whether the flow-direction arrows on the surface are drawn. */
+  showFlow: boolean
+  update: (deltaSeconds: number) => void
+  dispose: () => void
+}
+
+/** Spacing of the rebuilt cross-sections along the channel, in meters. */
+const ROW_SPACING = 10
+/** Quads from bank to bank. */
+const COLUMNS = 4
+
+/**
+ * The ripples are layers of the two ripple maps. Each layer has its own size
+ * (`tile`, meters per repeat) and is turned by its own `angle` (degrees) from
+ * the channel, so no two layers share a grid and their repeats never line up
+ * into rows. All of them are carried down the channel, at `speed` times the
+ * flow speed. `weight` scales the layer's tilt.
+ */
+const RIPPLE_LAYERS = [
+  { map: 0, tile: 19, angle: 23, speed: 1, weight: 0.7 },
+  { map: 1, tile: 47, angle: -37, speed: 0.75, weight: 0.9 },
+  { map: 0, tile: 113, angle: 71, speed: 0.55, weight: 0.5 }
+] as const
+/**
+ * Wind does not ruffle water evenly. The ripples are scaled by a factor that
+ * wanders between these two over patches about GUST_SIZE meters across, which
+ * drift down the channel at GUST_SPEED times the flow speed.
+ */
+const GUST_CALM = 0.35
+const GUST_ROUGH = 1.25
+const GUST_SIZE = 140
+const GUST_SPEED = 0.4
+
+/** Spacing of the flow arrows along the channel, in meters. */
+const FLOW_ARROW_SPACING = 55
+/** Length of one chevron along the channel, in meters. */
+const FLOW_ARROW_LENGTH = 16
+/** Half-width of a chevron at its open (upstream) end, in meters. */
+const FLOW_ARROW_HALF_WIDTH = 7
+/** Stroke thickness of a chevron, in meters. */
+const FLOW_ARROW_STROKE = 1.6
+/** Arrows stay this many meters clear of the banks. */
+const FLOW_ARROW_BANK = 6
+/** How opaque the arrows are when shown. */
+const FLOW_ARROW_OPACITY = 0.85
+
+const WATER_IOR = 1.333
+/** Reflectance of water seen straight on. */
+const WATER_F0 = ((WATER_IOR - 1) / (WATER_IOR + 1)) ** 2
+const ROUGHNESS = 0.1
+/**
+ * Far away the ripples are smaller than a pixel and average out to a mirror,
+ * which would turn the sun's reflection into a single flickering pixel. Their
+ * spread goes into the roughness instead.
+ */
+const FAR_ROUGHNESS = 0.3
+const FAR_ROUGHNESS_START = 400
+const FAR_ROUGHNESS_END = 5000
+/** The water thins out over this many meters toward the edge of a strip, where the strip ends above the ground. */
+const BANK_FADE = 4
+
+/**
+ * The reflected ray is followed through the screen in steps that each grow by
+ * this factor, starting at this fraction of the distance to the camera (about
+ * two pixels). 30 steps reach roughly ten times that distance.
+ */
+const TRACE_STEPS = 30
+const TRACE_FIRST_STEP = 0.004
+const TRACE_GROWTH = 1.3
+/** Halvings of the step in which the ray entered the scene, to pin down where. */
+const TRACE_REFINEMENTS = 5
+/**
+ * A ray further behind the visible surface than this many of its own steps
+ * did not enter that surface: it passed behind something nearer the camera.
+ */
+const TRACE_THICKNESS = 1.5
+/** Reflections fade out over this fraction of the screen toward its edges, where the picture ends. */
+const TRACE_EDGE_FADE = 0.05
+/**
+ * Share of the ripples' tilt that bends the traced ray. One pixel of distant
+ * water holds many ripples and reflects their average; bending the single ray
+ * of that pixel by a single ripple makes the reflection sparkle instead.
+ */
+const TRACE_RIPPLE = 0.3
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type ShaderNode = any
+
+/**
+ * Environment lighting whose reflection can be replaced: the sky is all the
+ * scene's environment knows, and `reflection` turns the sky's reflection into
+ * the reflection of whatever the surface actually faces.
+ */
+class ReflectingEnvironmentNode extends THREE.EnvironmentNode {
+  private readonly reflection: (sky: ShaderNode) => ShaderNode
+
+  constructor(envNode: THREE.Node, reflection: (sky: ShaderNode) => ShaderNode) {
+    super(envNode)
+    this.reflection = reflection
+  }
+
+  override setup(builder: THREE.NodeBuilder): undefined {
+    super.setup(builder)
+    const radiance = (builder.context as { radiance: ShaderNode }).radiance
+    radiance.assign(this.reflection(radiance))
+  }
+}
+
+class WaterMaterial extends THREE.MeshPhysicalNodeMaterial {
+  /** Turns the reflection of the sky into what the water reflects. */
+  reflection: ((sky: ShaderNode) => ShaderNode) | null = null
+
+  override setupEnvironment(builder: THREE.NodeBuilder): THREE.EnvironmentNode | null {
+    const { reflection } = this
+    const envNode = (builder as unknown as { environmentNode: THREE.Node | null }).environmentNode
+    if (!reflection || !envNode) return super.setupEnvironment(builder)
+    return new ReflectingEnvironmentNode(envNode, reflection)
+  }
+}
+
+interface CrossSection {
+  left: THREE.Vector3
+  right: THREE.Vector3
+}
+
+/**
+ * Reads the bank-to-bank cross-sections of a strip, ordered downstream.
+ * Returns null when the mesh is not such a strip.
+ */
+function readCrossSections(mesh: THREE.Mesh, toRoot: THREE.Matrix4): CrossSection[] | null {
+  const position = mesh.geometry.getAttribute('position')
+  const uv = mesh.geometry.getAttribute('uv')
+  if (!position || !uv) return null
+
+  // Vertices that share uv.y form one cross-section; its ends are the banks.
+  const ends = new Map<number, { left: number; right: number }>()
+  for (let i = 0; i < position.count; i++) {
+    const station = Math.round(uv.getY(i) * 1000)
+    const end = ends.get(station)
+    if (!end) {
+      ends.set(station, { left: i, right: i })
+    } else {
+      if (uv.getX(i) < uv.getX(end.left)) end.left = i
+      if (uv.getX(i) > uv.getX(end.right)) end.right = i
+    }
+  }
+
+  const sections: CrossSection[] = []
+  for (const station of [...ends.keys()].sort((a, b) => a - b)) {
+    const { left, right } = ends.get(station)!
+    if (uv.getX(right) - uv.getX(left) < 0.5) continue
+    sections.push({
+      left: new THREE.Vector3().fromBufferAttribute(position, left).applyMatrix4(toRoot),
+      right: new THREE.Vector3().fromBufferAttribute(position, right).applyMatrix4(toRoot)
+    })
+  }
+  if (sections.length < 2) return null
+
+  // Water runs downhill.
+  const first = sections[0]
+  const last = sections[sections.length - 1]
+  if (first.left.y + first.right.y < last.left.y + last.right.y) sections.reverse()
+  return sections
+}
+
+/**
+ * Rebuilds a strip as a grid of closely spaced cross-sections on smooth bank
+ * curves. The source quads are up to 350 m wide and 200 m long, and texture
+ * coordinates interpolated across those bend visibly at every diagonal.
+ */
+function buildStreamGeometry(sections: CrossSection[]): THREE.BufferGeometry {
+  const leftBank = new THREE.CatmullRomCurve3(
+    sections.map((section) => section.left),
+    false,
+    'centripetal'
+  )
+  const rightBank = new THREE.CatmullRomCurve3(
+    sections.map((section) => section.right),
+    false,
+    'centripetal'
+  )
+
+  const lastSection = sections.length - 1
+  const stations: number[] = []
+  for (let i = 0; i < lastSection; i++) {
+    const span = Math.max(
+      sections[i].left.distanceTo(sections[i + 1].left),
+      sections[i].right.distanceTo(sections[i + 1].right)
+    )
+    const pieces = Math.max(1, Math.ceil(span / ROW_SPACING))
+    for (let j = 0; j < pieces; j++) stations.push((i + j / pieces) / lastSection)
+  }
+  stations.push(1)
+
+  const lefts = stations.map((station) => leftBank.getPoint(station))
+  const rights = stations.map((station) => rightBank.getPoint(station))
+  const centers = lefts.map((left, i) => left.clone().add(rights[i]).multiplyScalar(0.5))
+  const lastRow = stations.length - 1
+
+  // Horizontal direction of the channel at each row, pointing downstream.
+  const flows: THREE.Vector3[] = []
+  for (let i = 0; i <= lastRow; i++) {
+    const flow = centers[Math.min(i + 1, lastRow)].clone().sub(centers[Math.max(i - 1, 0)])
+    flow.y = 0
+    if (flow.lengthSq() < 1e-8) flow.copy(flows[i - 1] ?? new THREE.Vector3(1, 0, 0))
+    flows.push(flow.normalize())
+  }
+
+  // The across coordinate must grow toward `flow x up`, so that it, the along
+  // coordinate and up make the right-handed frame the normal maps expect.
+  // Which bank that is depends on how the strip was authored.
+  let handedness = 0
+  for (let i = 0; i <= lastRow; i++) {
+    handedness += (rights[i].x - lefts[i].x) * -flows[i].z + (rights[i].z - lefts[i].z) * flows[i].x
+  }
+  const side = handedness >= 0 ? 1 : -1
+
+  const vertexCount = (lastRow + 1) * (COLUMNS + 1)
+  const positions = new Float32Array(vertexCount * 3)
+  const streams = new Float32Array(vertexCount * 2)
+  const flowDirs = new Float32Array(vertexCount * 3)
+  const banks = new Float32Array(vertexCount)
+
+  const point = new THREE.Vector3()
+  let along = 0
+  for (let i = 0; i <= lastRow; i++) {
+    if (i > 0) along += centers[i].distanceTo(centers[i - 1])
+    const width = lefts[i].distanceTo(rights[i])
+    for (let j = 0; j <= COLUMNS; j++) {
+      const fraction = j / COLUMNS
+      const vertex = i * (COLUMNS + 1) + j
+      point.lerpVectors(lefts[i], rights[i], fraction)
+      positions.set([point.x, point.y, point.z], vertex * 3)
+      streams.set([side * (fraction - 0.5) * width, along], vertex * 2)
+      flowDirs.set([flows[i].x, 0, flows[i].z], vertex * 3)
+      banks[vertex] = (0.5 - Math.abs(fraction - 0.5)) * width
+    }
+  }
+
+  const indices: number[] = []
+  for (let i = 0; i < lastRow; i++) {
+    for (let j = 0; j < COLUMNS; j++) {
+      const a = i * (COLUMNS + 1) + j
+      const b = a + 1
+      const c = a + COLUMNS + 1
+      const d = c + 1
+      // Wound to face up.
+      if (side > 0) indices.push(a, b, c, b, d, c)
+      else indices.push(a, c, b, b, c, d)
+    }
+  }
+
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  geometry.setAttribute('stream', new THREE.BufferAttribute(streams, 2))
+  geometry.setAttribute('flowDir', new THREE.BufferAttribute(flowDirs, 3))
+  geometry.setAttribute('bank', new THREE.BufferAttribute(banks, 1))
+  geometry.setIndex(indices)
+  geometry.computeVertexNormals()
+  geometry.computeBoundingBox()
+  geometry.computeBoundingSphere()
+  return geometry
+}
+
+function disposeSourceMesh(mesh: THREE.Mesh) {
+  mesh.removeFromParent()
+  mesh.geometry.dispose()
+  const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+  for (const material of materials) {
+    for (const value of Object.values(material)) {
+      if ((value as THREE.Texture | null)?.isTexture) (value as THREE.Texture).dispose()
+    }
+    material.dispose()
+  }
+}
+
+export function createReservoirWater(options: ReservoirWaterOptions): ReservoirWaterHandle {
+  const { source, rippleMaps } = options
+
+  const color = uniform(new THREE.Color('#1c3d36'))
+  const rippleStrength = uniform(0.25)
+  const rippleScale = uniform(1)
+  const clarity = uniform(0.8)
+  const layers = RIPPLE_LAYERS.map((layer) => ({
+    ...layer,
+    radians: THREE.MathUtils.degToRad(layer.angle),
+    /** How far the layer has been carried, in repeats of its own map. */
+    offset: uniform(new THREE.Vector2())
+  }))
+  /** How far the gust patches have drifted down the channel, in meters. */
+  const gustDrift = uniform(0)
+
+  const material = new WaterMaterial()
+  material.transparent = true
+  material.depthWrite = false
+  material.metalness = 0
+  material.ior = WATER_IOR
+
+  const stream: ShaderNode = attribute('stream', 'vec2')
+  const bank: ShaderNode = attribute('bank', 'float')
+  const flowWorld: ShaderNode = varying(modelWorldMatrix.mul(vec4(attribute('flowDir', 'vec3'), 0)).xyz)
+
+  const turn = (vector: ShaderNode, radians: number): ShaderNode => {
+    const cos = Math.cos(radians)
+    const sin = Math.sin(radians)
+    return vec2(vector.x.mul(cos).sub(vector.y.mul(sin)), vector.x.mul(sin).add(vector.y.mul(cos)))
+  }
+
+  /** Slope of the ripples, as x across and y along the channel. */
+  const rippleSlope = (): ShaderNode => {
+    let slope: ShaderNode = vec2(0)
+    for (const layer of layers) {
+      const uv = turn(stream, layer.radians).div(rippleScale.mul(layer.tile)).sub(layer.offset)
+      const tilt = texture(rippleMaps[layer.map], uv).xy.mul(2).sub(1)
+      // The map tilts along its own axes: turn that back to the channel's.
+      slope = slope.add(turn(tilt, -layer.radians).mul(layer.weight))
+    }
+    const patch = mx_noise_float(vec3(stream.sub(vec2(0, gustDrift)).div(GUST_SIZE), 0))
+    return slope.mul(mix(GUST_CALM, GUST_ROUGH, smoothstep(-0.5, 0.5, patch)))
+  }
+
+  material.colorNode = color
+
+  // Water lies level whatever the strip under it does, so the ripples tilt
+  // straight up rather than the normal of the mesh.
+  material.normalNode = Fn(() => {
+    const slope = rippleSlope().mul(rippleStrength)
+    const along: ShaderNode = normalize(flowWorld)
+    const across = vec3(along.z.negate(), 0, along.x)
+    const normalWorld = normalize(vec3(0, 1, 0).add(across.mul(slope.x)).add(along.mul(slope.y)))
+    return transformDirection(cameraViewMatrix, normalWorld)
+  })()
+
+  material.roughnessNode = mix(
+    ROUGHNESS,
+    FAR_ROUGHNESS,
+    smoothstep(FAR_ROUGHNESS_START, FAR_ROUGHNESS_END, length(positionView))
+  )
+
+  // The scene without the water, which is drawn after everything solid.
+  const sceneDepth: ShaderNode = viewportDepthTexture()
+  /** View-space z of the scene at a place on screen. */
+  const sceneViewZ = (uv?: ShaderNode): ShaderNode =>
+    perspectiveDepthToViewZ((uv ? sceneDepth.sample(uv).level(0) : sceneDepth).r, cameraNear, cameraFar)
+
+  material.opacityNode = Fn(() => {
+    // Length of the line of sight between the surface and whatever is under it.
+    const path = positionView.z.sub(sceneViewZ()).mul(length(positionView).div(positionView.z.negate()))
+    const hidden = float(1).sub(exp(max(path, 0).div(clarity).negate()))
+    // What the surface reflects it reflects however shallow the water is.
+    const cosView = max(normalize(cameraPosition.sub(positionWorld)).y, 0)
+    const fresnel = float(WATER_F0).add(float(1 - WATER_F0).mul(pow(float(1).sub(cosView), 5)))
+    return mix(hidden, 1, fresnel).mul(smoothstep(0, BANK_FADE, bank))
+  })()
+
+  // Follows the mirrored line of sight across the screen until it goes behind
+  // something that is drawn there, and reflects that instead of the sky.
+  material.reflection = (sky) =>
+    Fn(() => {
+      const level = transformDirection(cameraViewMatrix, vec3(0, 1, 0))
+      const normal = normalize(mix(level, normalView, TRACE_RIPPLE))
+      const direction = reflect(positionViewDirection.negate(), normal).toVar()
+      /** The point this far along the ray, and where it is on screen. */
+      const along = (distance: ShaderNode) => {
+        const point = positionView.add(direction.mul(distance)).toVar()
+        const clip = cameraProjectionMatrix.mul(vec4(point, 1)).toVar()
+        const uv = clip.xy.div(clip.w).mul(vec2(0.5, -0.5)).add(0.5).toVar()
+        return { point, clip, uv }
+      }
+
+      // The ray enters the scene between `before` and `reach`.
+      const before = float(0).toVar()
+      const reach = length(positionView).mul(TRACE_FIRST_STEP).add(1).toVar()
+      const found = float(0).toVar()
+      Loop(TRACE_STEPS, () => {
+        const { point, clip, uv } = along(reach)
+        const offScreen = clip.w
+          .lessThanEqual(0)
+          .or(min(uv.x, uv.y).lessThan(0))
+          .or(max(uv.x, uv.y).greaterThan(1))
+        If(offScreen, () => {
+          Break()
+        })
+        const behind = sceneViewZ(uv).sub(point.z).toVar()
+        const thickness = reach.sub(before).mul(TRACE_THICKNESS).add(1)
+        If(behind.greaterThan(0).and(behind.lessThan(thickness)), () => {
+          found.assign(1)
+          Break()
+        })
+        before.assign(reach)
+        reach.mulAssign(TRACE_GROWTH)
+      })
+      If(found.greaterThan(0.5), () => {
+        Loop(TRACE_REFINEMENTS, () => {
+          const middle = before.add(reach).mul(0.5).toVar()
+          const { point, uv } = along(middle)
+          If(sceneViewZ(uv).greaterThan(point.z), () => {
+            reach.assign(middle)
+          }).Else(() => {
+            before.assign(middle)
+          })
+        })
+      })
+
+      // Where the ray reaches the sky, whatever stands in front of the sky
+      // there is reflected along with it.
+      let above: ShaderNode = sky
+      if (options.skyCover) {
+        const cover: ShaderNode = options.skyCover(transformDirection(cameraWorldMatrix, direction))
+        above = sky.mul(cover.a.oneMinus()).add(cover.rgb.mul(materialEnvIntensity))
+      }
+
+      const { uv } = along(reach)
+      const edge = min(min(uv.x, uv.x.oneMinus()), min(uv.y, uv.y.oneMinus()))
+      const weight = found.mul(smoothstep(0, TRACE_EDGE_FADE, edge))
+      return mix(above, viewportSharedTexture(uv).level(float(0)).rgb, weight)
+    })()
+
+  // Chevrons drawn on top of the water, pointing and scrolling downstream.
+  const flowScroll = uniform(0)
+  const flowMaterial = new THREE.NodeMaterial()
+  flowMaterial.transparent = true
+  flowMaterial.depthWrite = false
+  flowMaterial.depthTest = true
+  flowMaterial.fog = false
+  flowMaterial.lights = false
+  flowMaterial.polygonOffset = true
+  flowMaterial.polygonOffsetFactor = -2
+  flowMaterial.polygonOffsetUnits = -2
+  flowMaterial.colorNode = vec3(0.45, 0.95, 1)
+  flowMaterial.opacityNode = Fn(() => {
+    // One arrow per spacing: tip at the downstream end of the cell, open end
+    // upstream, so the chevron points the way the water runs.
+    const cell = fract(stream.y.sub(flowScroll).div(FLOW_ARROW_SPACING))
+    const pastTip = float(1).sub(cell).mul(FLOW_ARROW_SPACING)
+    const halfWidth = pastTip.div(FLOW_ARROW_LENGTH).mul(FLOW_ARROW_HALF_WIDTH)
+    const fromEdge = abs(abs(stream.x).sub(halfWidth))
+    const onStroke = select(
+      pastTip
+        .lessThan(FLOW_ARROW_LENGTH)
+        .and(fromEdge.lessThan(FLOW_ARROW_STROKE * 0.5))
+        .and(bank.greaterThan(FLOW_ARROW_BANK)),
+      float(FLOW_ARROW_OPACITY),
+      float(0)
+    )
+    return onStroke
+  })()
+
+  source.updateWorldMatrix(true, true)
+  const rootInverse = source.matrixWorld.clone().invert()
+  const strips: THREE.Mesh[] = []
+  source.traverse((object) => {
+    if ((object as THREE.Mesh).isMesh) strips.push(object as THREE.Mesh)
+  })
+
+  const meshes: THREE.Mesh[] = []
+  const flowMeshes: THREE.Mesh[] = []
+  const waterOrder = options.renderOrder ?? 0
+  for (const strip of strips) {
+    const sections = readCrossSections(strip, rootInverse.clone().multiply(strip.matrixWorld))
+    if (!sections) {
+      console.warn(`水面网格 ${strip.name} 不是沿河道铺设的条带，保留原样。`)
+      continue
+    }
+    const geometry = buildStreamGeometry(sections)
+    // Tree placement ray-casts against the water thousands of times.
+    geometry.boundsTree = new MeshBVH(geometry)
+
+    const mesh = new THREE.Mesh(geometry, material)
+    mesh.name = strip.parent?.name || strip.name
+    mesh.raycast = acceleratedRaycast
+    mesh.renderOrder = waterOrder
+    mesh.castShadow = false
+    mesh.receiveShadow = true
+    disposeSourceMesh(strip)
+    source.add(mesh)
+    meshes.push(mesh)
+
+    const flowMesh = new THREE.Mesh(geometry, flowMaterial)
+    flowMesh.name = `${mesh.name}_flow`
+    flowMesh.renderOrder = waterOrder + 1
+    flowMesh.castShadow = false
+    flowMesh.receiveShadow = false
+    flowMesh.frustumCulled = true
+    // Starts off: the GUI turns it on when someone wants to see the flow.
+    flowMesh.visible = false
+    source.add(flowMesh)
+    flowMeshes.push(flowMesh)
+  }
+
+  const handle: ReservoirWaterHandle = {
+    meshes,
+    params: { color, rippleStrength, rippleScale, clarity },
+    flowSpeed: 1.2,
+    get showFlow() {
+      return flowMeshes[0]?.visible ?? false
+    },
+    set showFlow(value) {
+      for (const mesh of flowMeshes) mesh.visible = value
+    },
+    update(deltaSeconds) {
+      const scale = Math.max(Number(rippleScale.value), 1e-3)
+      const carried = handle.flowSpeed * deltaSeconds
+      for (const layer of layers) {
+        // Down the channel, in the layer's own turned axes. Wrapped at one
+        // repeat, where the map looks the same.
+        const repeats = (carried * layer.speed) / (layer.tile * scale)
+        const offset = layer.offset.value as THREE.Vector2
+        offset.x = THREE.MathUtils.euclideanModulo(offset.x - Math.sin(layer.radians) * repeats, 1)
+        offset.y = THREE.MathUtils.euclideanModulo(offset.y + Math.cos(layer.radians) * repeats, 1)
+      }
+      gustDrift.value = Number(gustDrift.value) + carried * GUST_SPEED
+      // Same motion as the ripples: the arrows ride the current downstream.
+      flowScroll.value =
+        (Number(flowScroll.value) + carried) % FLOW_ARROW_SPACING
+    },
+    dispose() {
+      for (const mesh of flowMeshes) mesh.removeFromParent()
+      flowMeshes.length = 0
+      for (const mesh of meshes) {
+        mesh.removeFromParent()
+        mesh.geometry.dispose()
+      }
+      meshes.length = 0
+      material.dispose()
+      flowMaterial.dispose()
+    }
+  }
+  return handle
+}

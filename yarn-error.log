@@ -1,0 +1,50 @@
+Arguments: 
+  C:\Program Files\nodejs\node.exe C:\Program Files (x86)\Yarn\bin\yarn.js add three-mesh-bvh -W
+
+PATH: 
+  C:\Program Files\PowerShell\7;D:\jdk17\bin;C:\Program Files\Common Files\Oracle\Java\javapath;C:\Python311\Scripts\;C:\Python311\;C:\Windows\system32;C:\Windows;C:\Windows\System32\Wbem;C:\Windows\System32\WindowsPowerShell\v1.0\;C:\Windows\System32\OpenSSH\;C:\Program Files (x86)\NVIDIA Corporation\PhysX\Common;C:\Program Files\Microsoft SQL Server\120\Tools\Binn\;C:\Program Files\TortoiseSVN\bin;C:\Program Files\TortoiseGit\bin;C:\Program Files (x86)\Yarn\bin\;C:\Program Files\dotnet\;C:\Users\Administrator\AppData\Roaming\nvm;C:\Program Files\nodejs;C:\ProgramData\chocolatey\bin;E:\2024\swigwin-4.2.1;D:\GUOYUA~1\VPN\bin;C:\Program Files\NVIDIA Corporation\NVIDIA app\NvDLISR;D:\Program Files\CMake\bin;D:\Program Files\KTX-Software\bin;D:\Docker\resources\bin;C:\Program Files\Common Files\Autodesk Shared\;C:\Program Files\gstreamer\1.0\mingw_x86_64\bin;C:\Program Files\Git\cmd;C:\Program Files\WSL\;C:\Program Files\PowerShell\7\;C:\Users\Administrator\AppData\Local\pnpm\bin;C:\Users\Administrator\AppData\Local\hermes\hermes-agent\venv\Scripts;C:\Users\Administrator\AppData\Local\hermes\bin;C:\Users\Administrator\AppData\Local\codegraph\current\bin;C:\Users\Administrator\.cargo\bin;C:\Users\Administrator\AppData\Local\Volta\bin;C:\Users\Administrator\AppData\Local\pnpm;C:\Users\Administrator\AppData\Local\Microsoft\WindowsApps;C:\Users\Administrator\AppData\Local\Yarn\bin;C:\Users\Administrator\.dotnet\tools;C:\Users\Administrator\AppData\Roaming\nvm;C:\Program Files\nodejs;D:\Microsoft VS Code\bin;%DevEco Studio%;E:\2024\swigwin-4.2.1;C:\Users\Administrator\AppData\Local\Programs\Ollama;C:\Users\Administrator\AppData\Local\GitHubDesktop\bin;D:\Program Files\cursor\resources\app\bin;C:\Users\Administrator\AppData\Local\Microsoft\WinGet\Links;;D:\Program Files\Obsidian;D:\Program Files\draw.io;C:\Users\Administrator\.dotnet\tools;D:\Ollama;C:\Users\Administrator\.local/share/ego\active_version_dir
+
+Yarn version: 
+  1.22.4
+
+Node version: 
+  26.7.0
+
+Platform: 
+  win32 x64
+
+Trace: 
+  Error: EPERM: operation not permitted, unlink 'E:\2026\米市水库\demo\node_modules\@rollup\rollup-win32-x64-msvc\rollup.win32-x64-msvc.node'
+
+npm manifest: 
+  {
+    "name": "mishi-webgpu-demo",
+    "private": true,
+    "version": "0.0.0",
+    "type": "module",
+    "scripts": {
+      "dev": "vite",
+      "build": "vue-tsc -b && vite build",
+      "preview": "vite preview"
+    },
+    "dependencies": {
+      "@dgreenheck/ez-tree": "file:../../ez-tree-webgpu/dgreenheck-ez-tree-1.1.0.tgz",
+      "three": "latest",
+      "vue": "^3.5.0"
+    },
+    "devDependencies": {
+      "@types/node": "^22.0.0",
+      "@types/three": "latest",
+      "@vitejs/plugin-vue": "^5.2.0",
+      "@webgpu/types": "^0.1.0",
+      "typescript": "~5.7.0",
+      "vite": "^6.0.0",
+      "vue-tsc": "^2.2.0"
+    }
+  }
+
+yarn manifest: 
+  No manifest
+
+Lockfile: 
+  No lockfile
