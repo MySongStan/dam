@@ -6,6 +6,8 @@ import {
   Loop,
   abs,
   attribute,
+  floor,
+  mod,
   cameraFar,
   cameraNear,
   cameraPosition,
@@ -93,6 +95,11 @@ export interface ReservoirWaterHandle {
   flowSpeed: number
   /** Whether the flow-direction arrows on the surface are drawn. */
   showFlow: boolean
+  /**
+   * Whether the stream-coordinate UV debug overlay is drawn. The rebuilt water
+   * has no artist UV; ripples use `stream` in metres (across, along).
+   */
+  showUv: boolean
   update: (deltaSeconds: number) => void
   dispose: () => void
 }
@@ -136,6 +143,8 @@ const FLOW_ARROW_STROKE = 1.6
 const FLOW_ARROW_BANK = 6
 /** How opaque the arrows are when shown. */
 const FLOW_ARROW_OPACITY = 0.85
+/** Checker size for the stream-UV debug overlay, in metres. */
+const UV_DEBUG_TILE = 20
 
 const WATER_IOR = 1.333
 /** Reflectance of water seen straight on. */
@@ -151,6 +160,12 @@ const FAR_ROUGHNESS_START = 400
 const FAR_ROUGHNESS_END = 5000
 /** The water thins out over this many meters toward the edge of a strip, where the strip ends above the ground. */
 const BANK_FADE = 4
+/**
+ * The strip is wider than the terrain. Where the depth behind the surface is
+ * farther than this, there is no river bed, so the water is not drawn.
+ */
+const BED_CLIP_NEAR = 60
+const BED_CLIP_FAR = 110
 
 /**
  * The reflected ray is followed through the screen in steps that each grow by
@@ -313,6 +328,8 @@ function buildStreamGeometry(sections: CrossSection[]): THREE.BufferGeometry {
   const streams = new Float32Array(vertexCount * 2)
   const flowDirs = new Float32Array(vertexCount * 3)
   const banks = new Float32Array(vertexCount)
+  /** Conventional UV: x = bank-to-bank 0..1, y = downstream 0..1. */
+  const uvs = new Float32Array(vertexCount * 2)
 
   const point = new THREE.Vector3()
   let along = 0
@@ -327,8 +344,12 @@ function buildStreamGeometry(sections: CrossSection[]): THREE.BufferGeometry {
       streams.set([side * (fraction - 0.5) * width, along], vertex * 2)
       flowDirs.set([flows[i].x, 0, flows[i].z], vertex * 3)
       banks[vertex] = (0.5 - Math.abs(fraction - 0.5)) * width
+      // y filled after the total length is known.
+      uvs.set([fraction, along], vertex * 2)
     }
   }
+  const totalAlong = Math.max(along, 1e-6)
+  for (let i = 0; i < vertexCount; i++) uvs[i * 2 + 1] /= totalAlong
 
   const indices: number[] = []
   for (let i = 0; i < lastRow; i++) {
@@ -345,6 +366,7 @@ function buildStreamGeometry(sections: CrossSection[]): THREE.BufferGeometry {
 
   const geometry = new THREE.BufferGeometry()
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+  geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
   geometry.setAttribute('stream', new THREE.BufferAttribute(streams, 2))
   geometry.setAttribute('flowDir', new THREE.BufferAttribute(flowDirs, 3))
   geometry.setAttribute('bank', new THREE.BufferAttribute(banks, 1))
@@ -412,6 +434,20 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     return slope.mul(mix(GUST_CALM, GUST_ROUGH, smoothstep(-0.5, 0.5, patch)))
   }
 
+  // The scene without the water, which is drawn after everything solid.
+  const sceneDepth: ShaderNode = viewportDepthTexture()
+  /** View-space z of the scene at a place on screen. */
+  const sceneViewZ = (uv?: ShaderNode): ShaderNode =>
+    perspectiveDepthToViewZ((uv ? sceneDepth.sample(uv).level(0) : sceneDepth).r, cameraNear, cameraFar)
+  /** Metres of water along the line of sight, never negative. */
+  const waterPath = (): ShaderNode =>
+    max(
+      positionView.z.sub(sceneViewZ()).mul(length(positionView).div(positionView.z.negate())),
+      0
+    )
+  /** 1 on the river bed, 0 where the strip hangs past the terrain. */
+  const overBed = (): ShaderNode => smoothstep(BED_CLIP_FAR, BED_CLIP_NEAR, waterPath())
+
   material.colorNode = color
 
   // Water lies level whatever the strip under it does, so the ripples tilt
@@ -430,20 +466,15 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     smoothstep(FAR_ROUGHNESS_START, FAR_ROUGHNESS_END, length(positionView))
   )
 
-  // The scene without the water, which is drawn after everything solid.
-  const sceneDepth: ShaderNode = viewportDepthTexture()
-  /** View-space z of the scene at a place on screen. */
-  const sceneViewZ = (uv?: ShaderNode): ShaderNode =>
-    perspectiveDepthToViewZ((uv ? sceneDepth.sample(uv).level(0) : sceneDepth).r, cameraNear, cameraFar)
-
   material.opacityNode = Fn(() => {
-    // Length of the line of sight between the surface and whatever is under it.
-    const path = positionView.z.sub(sceneViewZ()).mul(length(positionView).div(positionView.z.negate()))
-    const hidden = float(1).sub(exp(max(path, 0).div(clarity).negate()))
+    const path = waterPath()
+    const hidden = float(1).sub(exp(path.div(clarity).negate()))
     // What the surface reflects it reflects however shallow the water is.
     const cosView = max(normalize(cameraPosition.sub(positionWorld)).y, 0)
     const fresnel = float(WATER_F0).add(float(1 - WATER_F0).mul(pow(float(1).sub(cosView), 5)))
-    return mix(hidden, 1, fresnel).mul(smoothstep(0, BANK_FADE, bank))
+    return mix(hidden, 1, fresnel)
+      .mul(smoothstep(0, BANK_FADE, bank))
+      .mul(overBed())
   })()
 
   // Follows the mirrored line of sight across the screen until it goes behind
@@ -539,6 +570,24 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     return onStroke
   })()
 
+  // Stream coordinates as a UV checker: red = across, green = along (metres).
+  const uvMaterial = new THREE.NodeMaterial()
+  uvMaterial.transparent = false
+  uvMaterial.depthWrite = true
+  uvMaterial.depthTest = true
+  uvMaterial.fog = false
+  uvMaterial.lights = false
+  uvMaterial.polygonOffset = true
+  uvMaterial.polygonOffsetFactor = -4
+  uvMaterial.polygonOffsetUnits = -4
+  uvMaterial.colorNode = Fn(() => {
+    const u = stream.x.div(UV_DEBUG_TILE)
+    const v = stream.y.div(UV_DEBUG_TILE)
+    const check = abs(mod(floor(u).add(floor(v)), 2))
+    const tint = vec3(fract(u), fract(v), float(0.2))
+    return mix(tint, tint.mul(0.35), check)
+  })()
+
   source.updateWorldMatrix(true, true)
   const rootInverse = source.matrixWorld.clone().invert()
   const strips: THREE.Mesh[] = []
@@ -548,6 +597,7 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
 
   const meshes: THREE.Mesh[] = []
   const flowMeshes: THREE.Mesh[] = []
+  const uvMeshes: THREE.Mesh[] = []
   const waterOrder = options.renderOrder ?? 0
   for (const strip of strips) {
     const sections = readCrossSections(strip, rootInverse.clone().multiply(strip.matrixWorld))
@@ -579,6 +629,16 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     flowMesh.visible = false
     source.add(flowMesh)
     flowMeshes.push(flowMesh)
+
+    const uvMesh = new THREE.Mesh(geometry, uvMaterial)
+    uvMesh.name = `${mesh.name}_uv`
+    uvMesh.renderOrder = waterOrder + 2
+    uvMesh.castShadow = false
+    uvMesh.receiveShadow = false
+    uvMesh.frustumCulled = true
+    uvMesh.visible = false
+    source.add(uvMesh)
+    uvMeshes.push(uvMesh)
   }
 
   const handle: ReservoirWaterHandle = {
@@ -590,6 +650,12 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     },
     set showFlow(value) {
       for (const mesh of flowMeshes) mesh.visible = value
+    },
+    get showUv() {
+      return uvMeshes[0]?.visible ?? false
+    },
+    set showUv(value) {
+      for (const mesh of uvMeshes) mesh.visible = value
     },
     update(deltaSeconds) {
       const scale = Math.max(Number(rippleScale.value), 1e-3)
@@ -610,6 +676,8 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     dispose() {
       for (const mesh of flowMeshes) mesh.removeFromParent()
       flowMeshes.length = 0
+      for (const mesh of uvMeshes) mesh.removeFromParent()
+      uvMeshes.length = 0
       for (const mesh of meshes) {
         mesh.removeFromParent()
         mesh.geometry.dispose()
@@ -617,6 +685,7 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
       meshes.length = 0
       material.dispose()
       flowMaterial.dispose()
+      uvMaterial.dispose()
     }
   }
   return handle

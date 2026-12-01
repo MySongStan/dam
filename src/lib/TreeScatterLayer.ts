@@ -112,11 +112,40 @@ export interface TreeScatterOptions {
   seed?: number
   /** Hard cap on rejected candidates per tree. */
   maxAttemptsPerTree?: number
+  /** Initial global size multiplier (1 = placement scale). */
+  scale?: number
+  /** Initial wind sway amplitude. */
+  windStrength?: number
+  /** Initial wind oscillation rate. */
+  windFrequency?: number
+  /** Whether near-LOD instances cast shadows. */
+  castShadow?: boolean
+  /** Show / hide the whole field. */
+  visible?: boolean
+}
+
+/** Live knobs exposed to the debug GUI. */
+export interface TreeScatterRuntimeParams {
+  visible: boolean
+  scale: number
+  windStrength: number
+  windFrequency: number
+  castShadow: boolean
 }
 
 export interface TreeScatterHandle {
   group: THREE.Group
   count: number
+  /** Placement seed used when this field was built. */
+  seed: number
+  /** Requested placement budget (actual count may be lower). */
+  requestedCount: number
+  params: TreeScatterRuntimeParams
+  setVisible: (value: boolean) => void
+  setScale: (value: number) => void
+  setWindStrength: (value: number) => void
+  setWindFrequency: (value: number) => void
+  setCastShadow: (value: boolean) => void
   update: (camera: THREE.Camera, elapsedSeconds: number) => void
   dispose: () => void
 }
@@ -145,6 +174,8 @@ interface TreeSpot {
   speciesIndex: number
   position: THREE.Vector3
   quaternion: THREE.Quaternion
+  /** Placement scale before the live global multiplier. */
+  baseScale: number
   scale: THREE.Vector3
   /** Current LOD bucket. -1 until the first assignment. */
   level: number
@@ -407,19 +438,58 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     waterObstacles = [],
     count = 3000,
     seed = 20261112,
-    maxAttemptsPerTree = 60
+    maxAttemptsPerTree = 60,
+    scale: initialScale = 1,
+    windStrength: initialWindStrength = 0.5,
+    windFrequency: initialWindFrequency = 0.5,
+    castShadow: initialCastShadow = true,
+    visible: initialVisible = true
   } = options
+
+  const runtime: TreeScatterRuntimeParams = {
+    visible: initialVisible,
+    scale: initialScale,
+    windStrength: initialWindStrength,
+    windFrequency: initialWindFrequency,
+    castShadow: initialCastShadow
+  }
 
   const random = mulberry32(seed)
 
-  const box = new THREE.Box3().setFromObject(target)
-  if (box.isEmpty()) {
+  const emptyHandle = (): TreeScatterHandle => {
+    const group = new THREE.Group()
+    group.name = 'TreeScatter'
+    group.visible = runtime.visible
     return {
-      group: new THREE.Group(),
+      group,
       count: 0,
+      seed,
+      requestedCount: count,
+      params: runtime,
+      setVisible: (value) => {
+        runtime.visible = value
+        group.visible = value
+      },
+      setScale: (value) => {
+        runtime.scale = value
+      },
+      setWindStrength: (value) => {
+        runtime.windStrength = value
+      },
+      setWindFrequency: (value) => {
+        runtime.windFrequency = value
+      },
+      setCastShadow: (value) => {
+        runtime.castShadow = value
+      },
       update: () => {},
       dispose: () => {}
     }
+  }
+
+  const box = new THREE.Box3().setFromObject(target)
+  if (box.isEmpty()) {
+    return emptyHandle()
   }
 
   const targetHeight = Math.max((box.max.y - box.min.y) * 0.12, 20)
@@ -460,7 +530,8 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
 
       const template = templates[speciesPlan[i]]
       const scaleJitter = 0.85 + random() * 0.35
-      const uniformScale = template.baseScale * scaleJitter
+      const baseScale = template.baseScale * scaleJitter
+      const uniformScale = baseScale * runtime.scale
       const quaternion = new THREE.Quaternion().setFromAxisAngle(UP, random() * Math.PI * 2)
       const position = sample.point.clone()
       position.y -= Math.min(uniformScale * 0.02, 0.8)
@@ -469,6 +540,7 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
         speciesIndex: speciesPlan[i],
         position,
         quaternion,
+        baseScale,
         scale: new THREE.Vector3(uniformScale, uniformScale, uniformScale),
         level: -1,
         slot: -1,
@@ -519,6 +591,36 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
 
   const group = new THREE.Group()
   group.name = 'TreeScatter'
+  group.visible = runtime.visible
+
+  type LeafUniforms = {
+    uTime: { value: number }
+    uWindStrength: { value: THREE.Vector3 }
+    uWindFrequency: { value: number }
+    uWindScale: { value: number }
+  }
+
+  function leafUniformsOf(template: TreeTemplate): LeafUniforms | null {
+    const material = (
+      Array.isArray(template.leafMaterial) ? template.leafMaterial[0] : template.leafMaterial
+    ) as THREE.Material & { userData?: { uniforms?: LeafUniforms } }
+    return material.userData?.uniforms ?? null
+  }
+
+  function applyWindToMaterials() {
+    for (const template of templates) {
+      const uniforms = leafUniformsOf(template)
+      if (!uniforms) continue
+      uniforms.uWindStrength.value.set(
+        runtime.windStrength,
+        0,
+        runtime.windStrength
+      )
+      uniforms.uWindFrequency.value = runtime.windFrequency
+    }
+  }
+
+  applyWindToMaterials()
 
   // Spatial chunks: a small XZ grid, sized so each chunk holds roughly
   // TARGET_TREES_PER_CHUNK trees. Empty cells are skipped.
@@ -602,7 +704,7 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
           mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
           mesh.receiveShadow = true
           // Only the two nearest LODs cast shadows; far levels are for fill.
-          mesh.castShadow = levelIndex < SHADOW_LOD_LEVELS
+          mesh.castShadow = runtime.castShadow && levelIndex < SHADOW_LOD_LEVELS
         }
 
         group.add(bark, leaf)
@@ -753,9 +855,65 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     }
   }
 
+  function rewriteActiveInstances() {
+    const touched = new Set<Bucket>()
+    for (const spot of spots) {
+      if (spot.level < 0 || spot.slot < 0 || !spot.chunk) continue
+      const speciesBuckets = spot.chunk.buckets[spot.speciesIndex]
+      const bucket = speciesBuckets?.[spot.level]
+      if (!bucket) continue
+      writeSpot(spot, bucket, spot.slot)
+      touched.add(bucket)
+    }
+    for (const bucket of touched) {
+      bucket.bark.instanceMatrix.needsUpdate = true
+      bucket.leaf.instanceMatrix.needsUpdate = true
+    }
+  }
+
+  function applyCastShadow() {
+    for (const chunk of chunks) {
+      for (const speciesBuckets of chunk.buckets) {
+        if (!speciesBuckets) continue
+        for (const bucket of speciesBuckets) {
+          const enabled = runtime.castShadow && bucket.level < SHADOW_LOD_LEVELS
+          bucket.bark.castShadow = enabled
+          bucket.leaf.castShadow = enabled
+        }
+      }
+    }
+  }
+
   return {
     group,
     count: spots.length,
+    seed,
+    requestedCount: count,
+    params: runtime,
+    setVisible: (value: boolean) => {
+      runtime.visible = value
+      group.visible = value
+    },
+    setScale: (value: number) => {
+      runtime.scale = Math.max(0.05, value)
+      for (const spot of spots) {
+        const uniformScale = spot.baseScale * runtime.scale
+        spot.scale.set(uniformScale, uniformScale, uniformScale)
+      }
+      rewriteActiveInstances()
+    },
+    setWindStrength: (value: number) => {
+      runtime.windStrength = Math.max(0, value)
+      applyWindToMaterials()
+    },
+    setWindFrequency: (value: number) => {
+      runtime.windFrequency = Math.max(0, value)
+      applyWindToMaterials()
+    },
+    setCastShadow: (value: boolean) => {
+      runtime.castShadow = value
+      applyCastShadow()
+    },
     update: (camera: THREE.Camera, elapsedSeconds: number) => {
       assignLOD(camera)
       // One call per species drives all of its instanced leaves (shared material).

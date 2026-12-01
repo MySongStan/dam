@@ -12,7 +12,7 @@ import { getSunDirectionECEF } from '@takram/three-atmosphere'
 import { AtmosphereContext, AtmosphereLight, AtmosphereLightNode, skyBackground, skyEnvironment } from '@takram/three-atmosphere/webgpu'
 import { Ellipsoid, Geodetic, radians } from '@takram/three-geospatial'
 import { lensFlare, type LensFlareNode } from '@takram/three-geospatial/webgpu'
-import { cameraPosition, context, pass } from 'three/tsl'
+import { cameraPosition, color, context, Fn, materialColor, pass } from 'three/tsl'
 import { createReservoirWater, type ReservoirWaterHandle } from '../lib/ReservoirWater'
 import { SunGlareNode } from '../lib/SunGlareNode'
 import { createBacklightVeil, type BacklightVeilHandle } from '../lib/BacklightVeil'
@@ -20,13 +20,60 @@ import { createCloudMirror, type CloudMirrorHandle } from '../lib/CloudMirror'
 import { VOLUME_CLOUD_LAYER, createVolumeCloudLayer, loadVolumeCloudTextures, type VolumeCloudLayerHandle } from '../lib/VolumeCloudLayer'
 import { createTreeScatter, type TreeScatterHandle } from '../lib/TreeScatterLayer'
 import { createColorGrade, type ColorGrade } from '../lib/ColorGrade'
+import {
+  buildMaterialPatchPackage,
+  collectModelMaterials,
+  createMaterialIntervention,
+  downloadMaterialPatchPackage,
+  isMaterialPatchPackage,
+  loadMaterialConfigFile,
+  mergeMaterialRules,
+  readEditableMaterial,
+  rulesFromMaterialPatchPackage,
+  snapshotModelMaterials,
+  writeEditableMaterial,
+  type MaterialInterventionHandle,
+  type MaterialInterventionRule
+} from '../lib/ModelMaterialIntervention'
+import { createDxTerrainColorGrade, type DxTerrainColorGrade } from '../lib/DxTerrainColorGrade'
+import {
+  applyTupleToVector3,
+  downloadSceneConfig,
+  isSceneConfig,
+  loadSceneConfigFile,
+  vec3ToTuple,
+  type SceneConfig
+} from '../lib/SceneConfig'
 import modelUrls from 'virtual:model-manifest'
+import { createTextureNode } from '../lib/DamTextureNode'
+
+const DEFAULT_TREE_OPTIONS = {
+  count: 3000,
+  seed: 20261112,
+  scale: 1,
+  windStrength: 0.5,
+  windFrequency: 0.5,
+  castShadow: true,
+  visible: true
+}
 
 const containerRef = ref<HTMLDivElement | null>(null)
 const errorMessage = ref('')
+/** True only while WebGPU itself is still booting. */
 const loading = ref(true)
+/** Soft overlay on top of the live sky while models / flight finish. */
+const sceneLoading = ref(true)
+/** True while the pierce-in camera flight is running (hides HUD). */
+const introFlying = ref(false)
+const loadingProgress = ref(0)
+const loadingStage = ref('正在唤醒场景…')
 const progressText = ref('正在准备加载模型…')
 const failedModels = ref<string[]>([])
+/** Last mesh picked in the scene; empty when nothing is selected. */
+const pickedModelName = ref('')
+const pickedMeshName = ref('')
+const pickedMaterialName = ref('')
+const pickEnabled = ref(true)
 
 const statsFps = ref('0')
 const statsFrameMs = ref('0.0')
@@ -55,6 +102,38 @@ const WATER_RENDER_ORDER = 5
 // The backlight veil goes on top of everything.
 const BACKLIGHT_RENDER_ORDER = 1001
 
+/** High overview while the sky comes up and models stream in. */
+const INTRO_VIEW = {
+  position: new THREE.Vector3(38000, 26000, 38000),
+  target: new THREE.Vector3(0, 2200, 0)
+}
+/** Final framed shot of the reservoir after load. */
+const PRESET_VIEW = {
+  position: new THREE.Vector3(20910, 16324, 21619),
+  target: new THREE.Vector3(105, 2800, 814)
+}
+/** Overridden by sceneConfig.json when present. Default keeps a long cloud dive. */
+let presetFlightDuration = 4.8
+let loadedSceneConfig: SceneConfig | null = null
+let loadedSceneConfigUrl: string | null = null
+/** Last captured framing shown in the tools panel. */
+const capturedViewInfo = {
+  position: '未获取',
+  target: '未获取'
+}
+
+type CameraFlight = {
+  fromPos: THREE.Vector3
+  toPos: THREE.Vector3
+  fromTarget: THREE.Vector3
+  toTarget: THREE.Vector3
+  duration: number
+  elapsed: number
+  /** Smooth lerp, or a hang-above-then-plunge path through the cloud deck. */
+  mode: 'smooth' | 'pierce'
+  resolve: () => void
+}
+
 let renderer: THREE.WebGPURenderer | null = null
 let scene: THREE.Scene | null = null
 let camera: THREE.PerspectiveCamera | null = null
@@ -71,8 +150,20 @@ let atmosphereTimeOfDay = 12
 let atmosphereDayOfYear = dayOfYear(ATMOSPHERE_DATE)
 let sunIntensity = 0.9
 const worldUpECEF = new THREE.Vector3()
-const scaledEmissiveMaterials = new WeakSet<THREE.Material>()
 let animationId = 0
+/** Post-load material rules for every imported model except the water strip. */
+let materialIntervention: MaterialInterventionHandle | null = null
+/** Shared albedo grade for every `M_MS_DX_*` material. */
+let dxTerrainGrade: DxTerrainColorGrade | null = null
+/** Rules loaded from materialConfig.json before code rules are merged in. */
+let materialConfigFileRules: MaterialInterventionRule[] = []
+let materialConfigFileUrl: string | null = null
+let pickRaycaster: THREE.Raycaster | null = null
+let pickPointer = new THREE.Vector2()
+let pickPointerDown: { x: number; y: number } | null = null
+let pickPointerDownHandler: ((event: PointerEvent) => void) | null = null
+let pickPointerUpHandler: ((event: PointerEvent) => void) | null = null
+let pickPointerCancelHandler: ((event: PointerEvent) => void) | null = null
 let resizeHandler: (() => void) | null = null
 let abortController: AbortController | null = null
 let disposed = false
@@ -87,12 +178,15 @@ let waterNormalMap1: THREE.Texture | null = null
 let reservoirWater: ReservoirWaterHandle | null = null
 let treeScatter: TreeScatterHandle | null = null
 let treeZoneRoot: THREE.Object3D | null = null
+/** Placement + live knobs for the instanced tree field (GUI + rebuild). */
+const treeOptions = { ...DEFAULT_TREE_OPTIONS }
 let volumeCloud: VolumeCloudLayerHandle | null = null
 let backlightVeil: BacklightVeilHandle | null = null
 let cloudMirror: CloudMirrorHandle | null = null
 /** World-space height of the water that mirrors the clouds. */
 let waterHeight = 0
 let frameLastTime = 0
+let cameraFlight: CameraFlight | null = null
 let debugGui: GUI | null = null
 let renderPipeline: THREE.RenderPipeline | null = null
 let scenePass: ReturnType<typeof pass> | null = null
@@ -247,16 +341,702 @@ function setModelShadowFlags(root: THREE.Object3D, url: string) {
   })
 }
 
-function scaleModelEmissive(root: THREE.Object3D) {
-  root.traverse((obj) => {
-    const material = (obj as THREE.Mesh).material
-    const materials = Array.isArray(material) ? material : material ? [material] : []
-    for (const item of materials) {
-      const standard = item as THREE.MeshStandardMaterial
-      if (!standard.emissive || scaledEmissiveMaterials.has(standard)) continue
-      scaledEmissiveMaterials.add(standard)
-      standard.emissiveIntensity *= UNLIT_COLOR_SCALE
+function codeMaterialRules(): MaterialInterventionRule[] {
+  dxTerrainGrade ??= createDxTerrainColorGrade()
+  return [
+    {
+      id: 'exposure-emissive-scale',
+      // Fog / emissive colours were authored at exposure 0.6; keep their look
+      // after SCENE_EXPOSURE went up.
+      patch: (ctx) => {
+        const mat = ctx.material as THREE.MeshStandardMaterial
+        if (!mat.emissive) return
+        mat.emissiveIntensity *= UNLIT_COLOR_SCALE
+      }
+    },
+    {
+      id: 'dx-terrain-grade',
+      match: { material: /^M_MS_DX_/ },
+      asNodeMaterial: 'standard',
+      nodes: () => ({
+        colorNode: dxTerrainGrade!.colorNode
+      })
+    },
+    {
+      id:"dam-texture-make",
+      match:{
+        when:(ctx)=>['Standard_19','Standard_22','Standard_23','Standard_24',"19_Default_7403","qweqed_21","qwwe20","wq19","Navisworks material3"].includes( ctx.materialName)||false       
+      },
+      nodes:()=>({
+        colorNode: Fn(()=>{
+          const {colorNode}=createTextureNode('./textures/dam/SM_MSSK_HP_24_2_2_Tex.PNG',new THREE.Vector2(0.01,0.01))
+          return  colorNode.mul(materialColor)
+        })(),    
+        emissiveNode:color(0x000000)    
+      })
+    },
+    {
+      id:"dam-texture-make-down",
+      match:{material:'Standard_20'},
+      nodes:()=>({
+        colorNode:Fn(()=>{
+          const {colorNode}=createTextureNode('./textures/dam/Snipaste_2024-05-27_14-05-30.PNG',new THREE.Vector2(0.01,0.01))
+          return  colorNode.mul(materialColor)
+        })(),        
+        normalNode:createTextureNode('./textures/dam/Snipaste_2024-06-27_17-07-21.PNG',new THREE.Vector2(0.01,0.01)).colorNode,
+      })
+    },
+    {
+      id:"dam-texture-make-down-color",
+      match:{
+        when:(ctx)=>["Material #111","Material #110",].includes( ctx.materialName)||false       
+      },
+      nodes:()=>({
+        colorNode: Fn(()=>{
+          const {colorNode}=createTextureNode('./textures/dam/SM_MSSK_HP_24_2_2_Tex.PNG',new THREE.Vector2(0.01,0.01))
+          return  colorNode.mul(color(0xABA9A9))
+        })(),    
+        emissiveNode:color(0x000000)    
+      })
+    },
+  ]
+}
+
+function setupMaterialIntervention() {
+  if (materialIntervention) return materialIntervention
+  // File rules first; code rules with the same id replace them and run last.
+  materialIntervention = createMaterialIntervention(
+    mergeMaterialRules(materialConfigFileRules, codeMaterialRules())
+  )
+  return materialIntervention
+}
+
+async function loadDefaultMaterialConfig() {
+  const loaded = await loadMaterialConfigFile()
+  materialConfigFileRules = loaded.rules
+  materialConfigFileUrl = loaded.url
+  // Rebuild if something already constructed the registry without the file.
+  if (materialIntervention) {
+    materialIntervention.clear().add(
+      ...mergeMaterialRules(materialConfigFileRules, codeMaterialRules())
+    )
+  }
+  if (loaded.url) {
+    console.info(
+      `[materialConfig] loaded ${loaded.rules.length} rule(s) from ${loaded.url}`
+    )
+  }
+}
+
+function modelNameFromUrl(url: string): string {
+  try {
+    const path = new URL(url, window.location.href).pathname
+    const file = path.split('/').pop() || url
+    return decodeURIComponent(file.replace(/\.(glb|gltf)$/i, ''))
+  } catch {
+    return url
+  }
+}
+
+function tagImportedModel(root: THREE.Object3D, url: string) {
+  const modelName = modelNameFromUrl(url)
+  root.name = root.name || modelName
+  root.userData.modelUrl = url
+  root.userData.modelName = modelName
+}
+
+function interveneImportedModel(root: THREE.Object3D, url: string) {
+  setupMaterialIntervention().apply(root, url)
+  snapshotModelMaterials(root, url, modelNameFromUrl(url))
+}
+
+function findTaggedModelRoot(object: THREE.Object3D): THREE.Object3D | null {
+  let current: THREE.Object3D | null = object
+  while (current) {
+    if (current.userData?.modelUrl || current.userData?.modelName) return current
+    if (modelGroup && current.parent === modelGroup) return current
+    current = current.parent
+  }
+  return null
+}
+
+function materialNameFromHit(mesh: THREE.Mesh, faceMaterialIndex?: number): string {
+  const material = mesh.material
+  if (Array.isArray(material)) {
+    const index = faceMaterialIndex ?? 0
+    return material[index]?.name || material[0]?.name || '(unnamed)'
+  }
+  return material?.name || '(unnamed)'
+}
+
+function clearPickedInfo() {
+  pickedModelName.value = ''
+  pickedMeshName.value = ''
+  pickedMaterialName.value = ''
+}
+
+function pickFromPointerEvent(event: PointerEvent) {
+  if (!pickEnabled.value || !camera || !modelGroup || !renderer) return
+  const rect = renderer.domElement.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
+  pickPointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1
+  pickPointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1
+  pickRaycaster ??= new THREE.Raycaster()
+  pickRaycaster.setFromCamera(pickPointer, camera)
+  const hits = pickRaycaster.intersectObject(modelGroup, true)
+  if (hits.length === 0) {
+    clearPickedInfo()
+    return
+  }
+  const hit = hits[0]
+  const mesh = hit.object as THREE.Mesh
+  const root = findTaggedModelRoot(mesh)
+  pickedModelName.value =
+    (root?.userData?.modelName as string | undefined) || root?.name || mesh.name || '(unnamed)'
+  pickedMeshName.value = mesh.name || '(unnamed)'
+  pickedMaterialName.value = materialNameFromHit(mesh, hit.face?.materialIndex)
+}
+
+function setupModelPicking() {
+  if (!renderer || pickPointerDownHandler) return
+  const element = renderer.domElement
+  pickPointerDownHandler = (event: PointerEvent) => {
+    if (event.button !== 0) return
+    pickPointerDown = { x: event.clientX, y: event.clientY }
+  }
+  pickPointerUpHandler = (event: PointerEvent) => {
+    if (event.button !== 0 || !pickPointerDown) return
+    const dx = event.clientX - pickPointerDown.x
+    const dy = event.clientY - pickPointerDown.y
+    pickPointerDown = null
+    // Ignore drags so OrbitControls can orbit without changing the pick.
+    if (dx * dx + dy * dy > 16) return
+    pickFromPointerEvent(event)
+  }
+  pickPointerCancelHandler = () => {
+    pickPointerDown = null
+  }
+  element.addEventListener('pointerdown', pickPointerDownHandler)
+  element.addEventListener('pointerup', pickPointerUpHandler)
+  element.addEventListener('pointercancel', pickPointerCancelHandler)
+}
+
+function teardownModelPicking() {
+  if (!renderer) return
+  const element = renderer.domElement
+  if (pickPointerDownHandler) element.removeEventListener('pointerdown', pickPointerDownHandler)
+  if (pickPointerUpHandler) element.removeEventListener('pointerup', pickPointerUpHandler)
+  if (pickPointerCancelHandler) {
+    element.removeEventListener('pointercancel', pickPointerCancelHandler)
+  }
+  pickPointerDownHandler = null
+  pickPointerUpHandler = null
+  pickPointerCancelHandler = null
+  pickPointerDown = null
+  clearPickedInfo()
+}
+
+function exportMaterialPatchPackage() {
+  if (!modelGroup) return
+  const pkg = buildMaterialPatchPackage(modelGroup)
+  if (pkg.patches.length === 0) {
+    progressText.value = '没有可导出的材质修改（相对加载时基线无变化）。'
+    return
+  }
+  downloadMaterialPatchPackage(pkg, `material-patch-${Date.now()}.json`)
+  progressText.value = `已导出材质补丁包：${pkg.patches.length} 条。`
+}
+
+function formatViewTuple(tuple: [number, number, number]): string {
+  return tuple.map((n) => n.toFixed(2)).join(', ')
+}
+
+/** Store the live camera as the post-load preset and refresh the GUI readout. */
+function captureCurrentViewAsPreset(): boolean {
+  if (!camera || !controls) return false
+  PRESET_VIEW.position.copy(camera.position)
+  PRESET_VIEW.target.copy(controls.target)
+  const position = vec3ToTuple(PRESET_VIEW.position)
+  const target = vec3ToTuple(PRESET_VIEW.target)
+  capturedViewInfo.position = formatViewTuple(position)
+  capturedViewInfo.target = formatViewTuple(target)
+  progressText.value = `已获取视角 position=[${capturedViewInfo.position}] target=[${capturedViewInfo.target}]`
+  console.info('[scene-view]', { position, target, flightDuration: presetFlightDuration })
+  return true
+}
+
+function syncCapturedViewInfoFromPreset() {
+  capturedViewInfo.position = formatViewTuple(vec3ToTuple(PRESET_VIEW.position))
+  capturedViewInfo.target = formatViewTuple(vec3ToTuple(PRESET_VIEW.target))
+}
+
+function buildCurrentSceneConfig(): SceneConfig {
+  const water = reservoirWater
+  const dx = dxTerrainGrade
+  return {
+    version: 1,
+    kind: 'scene-config',
+    exportedAt: new Date().toISOString(),
+    camera: {
+      intro: {
+        position: vec3ToTuple(INTRO_VIEW.position),
+        target: vec3ToTuple(INTRO_VIEW.target)
+      },
+      preset: {
+        position: vec3ToTuple(PRESET_VIEW.position),
+        target: vec3ToTuple(PRESET_VIEW.target)
+      },
+      flightDuration: presetFlightDuration
+    },
+    atmosphere: {
+      timeOfDay: atmosphereTimeOfDay,
+      dayOfYear: atmosphereDayOfYear,
+      sunGlare: Number(sunGlare?.glare.value ?? 1),
+      backlight: Number(backlightVeil?.strength.value ?? 1)
+    },
+    lighting: {
+      sunIntensity,
+      directSun: Boolean(atmosphereLight?.direct.value ?? true),
+      castShadow: atmosphereLight?.castShadow ?? true,
+      environmentIntensity: scene?.environmentIntensity ?? 1.3,
+      exposure: renderer?.toneMappingExposure ?? SCENE_EXPOSURE
+    },
+    lensFlare: {
+      enabled: lensFlareEnabled,
+      strength: lensFlareStrength,
+      threshold: Number(lensFlareNode?.thresholdNode.thresholdLevel.value ?? LENS_FLARE_THRESHOLD)
+    },
+    colorGrade: colorGrade
+      ? {
+          enabled: Number(colorGrade.params.enabled.value) > 0.5,
+          saturation: Number(colorGrade.params.saturation.value),
+          vibrance: Number(colorGrade.params.vibrance.value),
+          contrast: Number(colorGrade.params.contrast.value),
+          gamma: Number(colorGrade.params.gamma.value),
+          hue: THREE.MathUtils.radToDeg(Number(colorGrade.params.hue.value)),
+          temperature: Number(colorGrade.params.temperature.value),
+          tint: Number(colorGrade.params.tint.value)
+        }
+      : undefined,
+    volumeCloud: volumeCloud
+      ? {
+          visible: volumeCloud.mesh.visible,
+          coverage: Number(volumeCloud.params.coverage.value),
+          density: Number(volumeCloud.params.density.value),
+          detail: Number(volumeCloud.params.detail.value),
+          brightness: Number(volumeCloud.params.brightness.value)
+        }
+      : undefined,
+    water: water
+      ? {
+          color: `#${(water.params.color.value as THREE.Color).getHexString()}`,
+          flowSpeed: water.flowSpeed,
+          showFlow: water.showFlow,
+          showUv: water.showUv,
+          rippleStrength: Number(water.params.rippleStrength.value),
+          rippleScale: Number(water.params.rippleScale.value),
+          clarity: Number(water.params.clarity.value)
+        }
+      : undefined,
+    dxTerrain: dx
+      ? {
+          strength: Number(dx.params.strength.value),
+          warmth: Number(dx.params.warmth.value),
+          saturationBoost: Number(dx.params.saturationBoost.value),
+          vibranceBoost: Number(dx.params.vibranceBoost.value),
+          chalkCrush: Number(dx.params.chalkCrush.value),
+          contrast: Number(dx.params.contrast.value),
+          hueShift: Number(dx.params.hueShift.value)
+        }
+      : undefined
+  }
+}
+
+function applyCameraConfigFromScene(cfg: SceneConfig) {
+  if (cfg.camera?.intro) {
+    applyTupleToVector3(INTRO_VIEW.position, cfg.camera.intro.position)
+    applyTupleToVector3(INTRO_VIEW.target, cfg.camera.intro.target)
+  }
+  if (cfg.camera?.preset) {
+    applyTupleToVector3(PRESET_VIEW.position, cfg.camera.preset.position)
+    applyTupleToVector3(PRESET_VIEW.target, cfg.camera.preset.target)
+  }
+  if (typeof cfg.camera?.flightDuration === 'number' && cfg.camera.flightDuration > 0) {
+    presetFlightDuration = cfg.camera.flightDuration
+  }
+  syncCapturedViewInfoFromPreset()
+}
+
+function applySceneConfig(cfg: SceneConfig) {
+  applyCameraConfigFromScene(cfg)
+
+  if (cfg.atmosphere) {
+    if (typeof cfg.atmosphere.dayOfYear === 'number') setAtmosphereDay(cfg.atmosphere.dayOfYear)
+    if (typeof cfg.atmosphere.timeOfDay === 'number') setAtmosphereTime(cfg.atmosphere.timeOfDay)
+    if (typeof cfg.atmosphere.sunGlare === 'number' && sunGlare) {
+      sunGlare.glare.value = cfg.atmosphere.sunGlare
     }
+    if (typeof cfg.atmosphere.backlight === 'number') {
+      if (backlightVeil) backlightVeil.strength.value = cfg.atmosphere.backlight
+      if (volumeCloud) volumeCloud.params.silverLining.value = cfg.atmosphere.backlight
+    }
+  }
+
+  if (cfg.lighting) {
+    if (typeof cfg.lighting.sunIntensity === 'number') {
+      sunIntensity = cfg.lighting.sunIntensity
+      applySunIntensity()
+    }
+    if (typeof cfg.lighting.directSun === 'boolean' && atmosphereLight) {
+      atmosphereLight.direct.value = cfg.lighting.directSun
+    }
+    if (typeof cfg.lighting.castShadow === 'boolean') {
+      if (atmosphereLight) atmosphereLight.castShadow = cfg.lighting.castShadow
+      if (renderer) renderer.shadowMap.enabled = cfg.lighting.castShadow
+    }
+    if (typeof cfg.lighting.environmentIntensity === 'number' && scene) {
+      scene.environmentIntensity = cfg.lighting.environmentIntensity
+    }
+    if (typeof cfg.lighting.exposure === 'number' && renderer) {
+      renderer.toneMappingExposure = cfg.lighting.exposure
+    }
+  }
+
+  if (cfg.lensFlare) {
+    if (typeof cfg.lensFlare.enabled === 'boolean') {
+      lensFlareEnabled = cfg.lensFlare.enabled
+      rebuildPipelineOutput()
+    }
+    if (typeof cfg.lensFlare.strength === 'number') {
+      lensFlareStrength = cfg.lensFlare.strength
+      applyLensFlareStrength(lensFlareStrength)
+    }
+    if (typeof cfg.lensFlare.threshold === 'number' && lensFlareNode) {
+      lensFlareNode.thresholdNode.thresholdLevel.value = cfg.lensFlare.threshold
+    }
+  }
+
+  if (cfg.colorGrade && colorGrade) {
+    const g = cfg.colorGrade
+    if (typeof g.enabled === 'boolean') colorGrade.params.enabled.value = g.enabled ? 1 : 0
+    if (typeof g.saturation === 'number') colorGrade.params.saturation.value = g.saturation
+    if (typeof g.vibrance === 'number') colorGrade.params.vibrance.value = g.vibrance
+    if (typeof g.contrast === 'number') colorGrade.params.contrast.value = g.contrast
+    if (typeof g.gamma === 'number') colorGrade.params.gamma.value = g.gamma
+    if (typeof g.hue === 'number') colorGrade.params.hue.value = THREE.MathUtils.degToRad(g.hue)
+    if (typeof g.temperature === 'number') colorGrade.params.temperature.value = g.temperature
+    if (typeof g.tint === 'number') colorGrade.params.tint.value = g.tint
+  }
+
+  if (cfg.volumeCloud && volumeCloud) {
+    const c = cfg.volumeCloud
+    if (typeof c.visible === 'boolean') volumeCloud.mesh.visible = c.visible
+    if (typeof c.coverage === 'number') volumeCloud.params.coverage.value = c.coverage
+    if (typeof c.density === 'number') volumeCloud.params.density.value = c.density
+    if (typeof c.detail === 'number') volumeCloud.params.detail.value = c.detail
+    if (typeof c.brightness === 'number') volumeCloud.params.brightness.value = c.brightness
+  }
+
+  if (cfg.water && reservoirWater) {
+    const w = cfg.water
+    if (typeof w.color === 'string') {
+      ;(reservoirWater.params.color.value as THREE.Color).set(w.color)
+    }
+    if (typeof w.flowSpeed === 'number') reservoirWater.flowSpeed = w.flowSpeed
+    if (typeof w.showFlow === 'boolean') reservoirWater.showFlow = w.showFlow
+    if (typeof w.showUv === 'boolean') reservoirWater.showUv = w.showUv
+    if (typeof w.rippleStrength === 'number') {
+      reservoirWater.params.rippleStrength.value = w.rippleStrength
+    }
+    if (typeof w.rippleScale === 'number') {
+      reservoirWater.params.rippleScale.value = w.rippleScale
+    }
+    if (typeof w.clarity === 'number') reservoirWater.params.clarity.value = w.clarity
+  }
+
+  if (cfg.dxTerrain) {
+    dxTerrainGrade ??= createDxTerrainColorGrade()
+    const dx = dxTerrainGrade
+    const d = cfg.dxTerrain
+    if (typeof d.strength === 'number') dx.params.strength.value = d.strength
+    if (typeof d.warmth === 'number') dx.params.warmth.value = d.warmth
+    if (typeof d.saturationBoost === 'number') dx.params.saturationBoost.value = d.saturationBoost
+    if (typeof d.vibranceBoost === 'number') dx.params.vibranceBoost.value = d.vibranceBoost
+    if (typeof d.chalkCrush === 'number') dx.params.chalkCrush.value = d.chalkCrush
+    if (typeof d.contrast === 'number') dx.params.contrast.value = d.contrast
+    if (typeof d.hueShift === 'number') dx.params.hueShift.value = d.hueShift
+  }
+}
+
+async function loadDefaultSceneConfig() {
+  const loaded = await loadSceneConfigFile()
+  loadedSceneConfig = loaded.config
+  loadedSceneConfigUrl = loaded.url
+  if (loaded.config) {
+    applyCameraConfigFromScene(loaded.config)
+    console.info(`[sceneConfig] loaded from ${loaded.url}`)
+  }
+}
+
+function exportSceneConfigFile() {
+  // Bake the live framing into preset so init lands on what you are looking at.
+  captureCurrentViewAsPreset()
+  const cfg = buildCurrentSceneConfig()
+  downloadSceneConfig(cfg, `sceneConfig-${Date.now()}.json`)
+  progressText.value = '已导出场景配置（含当前视角，初始化结束将飞到此视角）。'
+}
+
+async function importSceneConfigFile() {
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.accept = 'application/json,.json'
+  const file = await new Promise<File | null>((resolve) => {
+    input.onchange = () => resolve(input.files?.[0] ?? null)
+    input.click()
+  })
+  if (!file) return
+  try {
+    const parsed: unknown = JSON.parse(await file.text())
+    if (!isSceneConfig(parsed)) {
+      progressText.value = '场景配置格式不正确（需要 kind: scene-config）。'
+      return
+    }
+    loadedSceneConfig = parsed
+    loadedSceneConfigUrl = file.name
+    applySceneConfig(parsed)
+    if (camera && controls) applyCameraView(PRESET_VIEW)
+    applyFogForView()
+    progressText.value = `已导入场景配置「${file.name}」。`
+  } catch (error) {
+    console.error(error)
+    progressText.value = `导入场景配置失败：${error instanceof Error ? error.message : String(error)}`
+  }
+}
+
+async function importMaterialPatchPackage() {
+  if (!modelGroup) return
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.accept = 'application/json,.json'
+  const file = await new Promise<File | null>((resolve) => {
+    input.onchange = () => resolve(input.files?.[0] ?? null)
+    input.click()
+  })
+  if (!file) return
+  try {
+    const text = await file.text()
+    const parsed: unknown = JSON.parse(text)
+    if (!isMaterialPatchPackage(parsed)) {
+      progressText.value = '补丁包格式不正确（需要 kind: material-patch-package）。'
+      return
+    }
+    const rules = rulesFromMaterialPatchPackage(parsed)
+    const runner = createMaterialIntervention(rules)
+    let applied = 0
+    for (const child of modelGroup.children) {
+      const url = (child.userData.modelUrl as string | undefined) || child.name || ''
+      const result = runner.apply(child, url)
+      applied += result.hits.length
+    }
+    setupMaterialIntervention().add(...rules)
+    progressText.value = `已导入补丁包「${file.name}」：${parsed.patches.length} 条规则，命中 ${applied} 处。`
+  } catch (error) {
+    console.error(error)
+    progressText.value = `导入补丁包失败：${error instanceof Error ? error.message : String(error)}`
+  }
+}
+
+function applyCameraView(
+  view: { position: THREE.Vector3; target: THREE.Vector3 },
+  options?: { fitClip?: boolean }
+) {
+  if (!camera || !controls) return
+  camera.position.copy(view.position)
+  controls.target.copy(view.target)
+  if (options?.fitClip !== false) {
+    const distance = camera.position.distanceTo(controls.target)
+    camera.near = Math.max(distance / 1000, 0.1)
+    camera.far = Math.max(distance * 20, 100000)
+    camera.updateProjectionMatrix()
+    controls.maxDistance = camera.far * 0.8
+  }
+  controls.update()
+}
+
+function applyFogForView() {
+  if (!scene || !camera || !controls) return
+  const distance = camera.position.distanceTo(controls.target)
+  const fogNear = Math.max(distance * 0.8, 2000)
+  const fogFar = Math.max(distance * 6, camera.far * 0.85)
+  if (scene.fog instanceof THREE.Fog) {
+    scene.fog.near = fogNear
+    scene.fog.far = fogFar
+  } else {
+    scene.fog = new THREE.Fog(0xd8e2ea, fogNear, fogFar)
+    scene.fog.color.multiplyScalar(UNLIT_COLOR_SCALE)
+  }
+}
+
+function smoothstep01(t: number): number {
+  const x = Math.min(1, Math.max(0, t))
+  return x * x * (3 - 2 * x)
+}
+
+/**
+ * Height spends the first beat above the deck, then plunges through the cloud
+ * band, and softens into the landing for the last stretch.
+ */
+function pierceHeightEase(t: number): number {
+  if (t <= 0.22) return smoothstep01(t / 0.22) * 0.06
+  if (t <= 0.72) {
+    const u = (t - 0.22) / 0.5
+    return 0.06 + Math.pow(u, 1.15) * 0.74
+  }
+  return 0.8 + smoothstep01((t - 0.72) / 0.28) * 0.2
+}
+
+function estimateCloudTopY(): number {
+  if (volumeCloud?.mesh) {
+    return volumeCloud.mesh.position.y + volumeCloud.mesh.scale.y * 0.5
+  }
+  return 7000
+}
+
+function animateCameraToView(
+  view: { position: THREE.Vector3; target: THREE.Vector3 },
+  durationSeconds = 2.4,
+  mode: 'smooth' | 'pierce' = 'smooth'
+): Promise<void> {
+  if (!camera || !controls) return Promise.resolve()
+  if (cameraFlight) {
+    cameraFlight.resolve()
+    cameraFlight = null
+  }
+  return new Promise((resolve) => {
+    cameraFlight = {
+      fromPos: camera!.position.clone(),
+      toPos: view.position.clone(),
+      fromTarget: controls!.target.clone(),
+      toTarget: view.target.clone(),
+      duration: Math.max(durationSeconds, 0.05),
+      elapsed: 0,
+      mode,
+      resolve
+    }
+    controls!.enabled = false
+  })
+}
+
+function updateCameraFlight(deltaSeconds: number) {
+  if (!cameraFlight || !camera || !controls) return
+  cameraFlight.elapsed += deltaSeconds
+  const t = Math.min(1, cameraFlight.elapsed / cameraFlight.duration)
+
+  if (cameraFlight.mode === 'pierce') {
+    const horiz = smoothstep01(t)
+    const heightT = pierceHeightEase(t)
+    camera.position.x =
+      cameraFlight.fromPos.x + (cameraFlight.toPos.x - cameraFlight.fromPos.x) * horiz
+    camera.position.z =
+      cameraFlight.fromPos.z + (cameraFlight.toPos.z - cameraFlight.fromPos.z) * horiz
+    camera.position.y =
+      cameraFlight.fromPos.y + (cameraFlight.toPos.y - cameraFlight.fromPos.y) * heightT
+    controls.target.lerpVectors(cameraFlight.fromTarget, cameraFlight.toTarget, horiz)
+  } else {
+    const eased = smoothstep01(t)
+    camera.position.lerpVectors(cameraFlight.fromPos, cameraFlight.toPos, eased)
+    controls.target.lerpVectors(cameraFlight.fromTarget, cameraFlight.toTarget, eased)
+  }
+
+  if (t >= 1) {
+    const done = cameraFlight.resolve
+    cameraFlight = null
+    applyCameraView(
+      { position: camera.position.clone(), target: controls.target.clone() },
+      { fitClip: true }
+    )
+    applyFogForView()
+    controls.enabled = true
+    done()
+  }
+}
+
+/**
+ * After models are ready: climb above the cloud deck if needed, then dive
+ * through it into the configured preset framing.
+ */
+async function flyThroughCloudsToPreset(): Promise<void> {
+  if (!camera || !controls) return
+  const cloudTop = estimateCloudTopY()
+  const start = INTRO_VIEW.position.clone()
+  const preset = PRESET_VIEW.position.clone()
+  const target = PRESET_VIEW.target.clone()
+
+  // Keep the dive line roughly above the final shot so the pierce reads clearly.
+  const dir = new THREE.Vector3().subVectors(start, target)
+  if (dir.lengthSq() < 1) dir.set(1, 0.8, 1)
+  dir.normalize()
+  const above = Math.max(cloudTop + 12000, preset.y + 18000, start.y)
+  const diveStart = target.clone().addScaledVector(dir, Math.max(start.distanceTo(target), 28000))
+  diveStart.y = above
+
+  applyCameraView({ position: diveStart, target }, { fitClip: true })
+  applyFogForView()
+
+  const duration = Math.max(presetFlightDuration, 4.2)
+  loadingStage.value = '穿过云层…'
+  introFlying.value = true
+  try {
+    await animateCameraToView(PRESET_VIEW, duration, 'pierce')
+  } finally {
+    introFlying.value = false
+  }
+}
+
+/** Soft-fade newly added models so they appear gradually instead of popping in. */
+function fadeInObject(root: THREE.Object3D, durationSeconds = 0.65): Promise<void> {
+  type Entry = { material: THREE.Material; opacity: number; transparent: boolean }
+  const entries: Entry[] = []
+  root.traverse((object) => {
+    const mesh = object as THREE.Mesh
+    if (!(mesh as THREE.Mesh & { isMesh?: boolean }).isMesh) return
+    const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+    for (const material of materials) {
+      if (!material) continue
+      entries.push({
+        material,
+        opacity: material.opacity,
+        transparent: material.transparent
+      })
+      material.transparent = true
+      material.opacity = 0
+      material.needsUpdate = true
+    }
+  })
+  if (entries.length === 0) return Promise.resolve()
+
+  return new Promise((resolve) => {
+    const start = performance.now()
+    const tick = (now: number) => {
+      if (disposed) {
+        resolve()
+        return
+      }
+      const t = Math.min(1, (now - start) / (durationSeconds * 1000))
+      const eased = t * t * (3 - 2 * t)
+      for (const entry of entries) entry.material.opacity = entry.opacity * eased
+      if (t < 1) {
+        requestAnimationFrame(tick)
+        return
+      }
+      for (const entry of entries) {
+        entry.material.opacity = entry.opacity
+        entry.material.transparent = entry.transparent
+        entry.material.needsUpdate = true
+      }
+      resolve()
+    }
+    requestAnimationFrame(tick)
   })
 }
 
@@ -282,19 +1062,7 @@ function fitCameraToGroup(group: THREE.Group) {
   controls.target.copy(center)
   controls.maxDistance = camera.far * 0.8
   controls.update()
-
-  if (scene) {
-    // 按场景尺度设置雾效，避免俯瞰时吞白整块地形
-    const fogNear = Math.max(distance * 0.8, maxDim * 0.5)
-    const fogFar = Math.max(distance * 6, camera.far * 0.85)
-    if (scene.fog instanceof THREE.Fog) {
-      scene.fog.near = fogNear
-      scene.fog.far = fogFar
-    } else {
-      scene.fog = new THREE.Fog(0xd8e2ea, fogNear, fogFar)
-      scene.fog.color.multiplyScalar(UNLIT_COLOR_SCALE)
-    }
-  }
+  applyFogForView()
 }
 
 function updateAtmosphereSun() {
@@ -485,16 +1253,20 @@ function setupGroundForModels() {
   scene.add(ground)
 }
 
-async function setupVolumeCloudLayer() {
-  if (!scene || !camera || !modelGroup || !atmosphereContext || volumeCloud) return
+/**
+ * Build the cloud slab early from a provisional scene scale so the sky is
+ * already filled while models are still streaming in.
+ */
+async function setupVolumeCloudLayer(options?: {
+  center?: THREE.Vector3
+  terrainHeight?: number
+  horizontal?: number
+}) {
+  if (!scene || !camera || !atmosphereContext || volumeCloud) return
 
-  const box = new THREE.Box3().setFromObject(modelGroup)
-  if (box.isEmpty()) return
-
-  const size = box.getSize(new THREE.Vector3())
-  const center = box.getCenter(new THREE.Vector3())
-  const horizontal = Math.max(size.x, size.z, 1)
-  const terrainHeight = Math.max(size.y, 1)
+  const center = options?.center?.clone() ?? new THREE.Vector3(0, 2500, 0)
+  const terrainHeight = Math.max(options?.terrainHeight ?? 2000, 1)
+  const horizontal = Math.max(options?.horizontal ?? 25000, 1)
 
   let textures
   try {
@@ -527,15 +1299,6 @@ async function setupVolumeCloudLayer() {
   scene.add(volumeCloud.mesh)
   camera.layers.enable(VOLUME_CLOUD_LAYER)
 
-  if (cloudMirror && reservoirWater) {
-    const waterBox = new THREE.Box3()
-    for (const mesh of reservoirWater.meshes) waterBox.expandByObject(mesh)
-    // The river drops a couple of hundred meters along its length; clouds
-    // kilometers up look the same mirrored at any height in that range.
-    waterHeight = (waterBox.min.y + waterBox.max.y) / 2
-    cloudMirror.setClouds(volumeCloud)
-  }
-
   // The sun is part of the sky, behind the clouds, and is bright enough to
   // show through any cloud that is not completely opaque. Now that the clouds
   // exist, swap in a sun that they block.
@@ -548,6 +1311,16 @@ async function setupVolumeCloudLayer() {
   }
 }
 
+function bindCloudMirrorToWater() {
+  if (!cloudMirror || !volumeCloud || !reservoirWater) return
+  const waterBox = new THREE.Box3()
+  for (const mesh of reservoirWater.meshes) waterBox.expandByObject(mesh)
+  // The river drops a couple of hundred meters along its length; clouds
+  // kilometers up look the same mirrored at any height in that range.
+  waterHeight = (waterBox.min.y + waterBox.max.y) / 2
+  cloudMirror.setClouds(volumeCloud)
+}
+
 function setupBacklightVeil() {
   if (!scene || !atmosphereContext || backlightVeil) return
   backlightVeil = createBacklightVeil({
@@ -558,21 +1331,43 @@ function setupBacklightVeil() {
   scene.add(backlightVeil.object)
 }
 
+function disposeTreeScatter() {
+  if (!treeScatter) return
+  scene?.remove(treeScatter.group)
+  treeScatter.dispose()
+  treeScatter = null
+}
+
 function setupTreeScatter() {
-  if (!scene || !treeZoneRoot || treeScatter) return
+  if (!scene || !treeZoneRoot) return
+  if (treeScatter) disposeTreeScatter()
 
   try {
     treeScatter = createTreeScatter({
       target: treeZoneRoot,
       waterObstacles: reservoirWater?.meshes ?? [],
-      count: 3000,
-      seed: 20261112
+      count: Math.max(0, Math.round(treeOptions.count)),
+      seed: Math.round(treeOptions.seed),
+      scale: treeOptions.scale,
+      windStrength: treeOptions.windStrength,
+      windFrequency: treeOptions.windFrequency,
+      castShadow: treeOptions.castShadow,
+      visible: treeOptions.visible
     })
     scene.add(treeScatter.group)
+    treeOptions.count = treeScatter.requestedCount
+    treeOptions.seed = treeScatter.seed
+    Object.assign(treeOptions, treeScatter.params)
   } catch (err) {
     console.error('植被布置失败', err)
     treeScatter = null
   }
+}
+
+function rebuildTreeScatterFromGui() {
+  if (!treeZoneRoot) return
+  setupTreeScatter()
+  progressText.value = `植被已重建：${treeScatter?.count ?? 0} 棵树`
 }
 
 function setupDebugPanel() {
@@ -602,6 +1397,7 @@ function setupDebugPanel() {
     waterColor: `#${((water?.params.color.value as THREE.Color | undefined) ?? new THREE.Color()).getHexString()}`,
     flowSpeed: water?.flowSpeed ?? 0,
     showFlow: water?.showFlow ?? false,
+    showUv: water?.showUv ?? false,
     rippleStrength: Number(water?.params.rippleStrength.value ?? 0),
     rippleScale: Number(water?.params.rippleScale.value ?? 1),
     waterClarity: Number(water?.params.clarity.value ?? 1),
@@ -819,6 +1615,12 @@ function setupDebugPanel() {
         water.showFlow = value
       })
     waterFolder
+      .add(params, 'showUv')
+      .name('显示UV')
+      .onChange((value) => {
+        water.showUv = value
+      })
+    waterFolder
       .add(params, 'rippleStrength', 0, 2, 0.05)
       .name('波纹强度')
       .onChange((value) => {
@@ -838,7 +1640,190 @@ function setupDebugPanel() {
       })
   }
 
+  if (treeScatter || treeZoneRoot) {
+    const treeFolder = gui.addFolder('植被')
+    const placed = { count: treeScatter?.count ?? 0 }
+    treeFolder.add(placed, 'count').name('实际数量').listen().disable()
+    treeFolder
+      .add(treeOptions, 'visible')
+      .name('显示')
+      .onChange((value: boolean) => {
+        treeScatter?.setVisible(value)
+      })
+    treeFolder
+      .add(treeOptions, 'scale', 0.2, 3, 0.01)
+      .name('整体缩放')
+      .onChange((value: number) => {
+        treeScatter?.setScale(value)
+      })
+    treeFolder
+      .add(treeOptions, 'windStrength', 0, 2, 0.01)
+      .name('风力')
+      .onChange((value: number) => {
+        treeScatter?.setWindStrength(value)
+      })
+    treeFolder
+      .add(treeOptions, 'windFrequency', 0, 2, 0.01)
+      .name('风频')
+      .onChange((value: number) => {
+        treeScatter?.setWindFrequency(value)
+      })
+    treeFolder
+      .add(treeOptions, 'castShadow')
+      .name('投射阴影')
+      .onChange((value: boolean) => {
+        treeScatter?.setCastShadow(value)
+      })
+    treeFolder.add(treeOptions, 'count', 100, 8000, 50).name('目标数量')
+    treeFolder.add(treeOptions, 'seed', 1, 99999999, 1).name('随机种子')
+    treeFolder
+      .add({ rebuild: () => {
+        rebuildTreeScatterFromGui()
+        placed.count = treeScatter?.count ?? 0
+      } }, 'rebuild')
+      .name('按数量/种子重建')
+  }
+
+  const toolsFolder = gui.addFolder('拾取 / 配置')
+  toolsFolder
+    .add(pickEnabled, 'value')
+    .name('启用拾取')
+    .onChange((value: boolean) => {
+      pickEnabled.value = value
+      if (!value) clearPickedInfo()
+    })
+  toolsFolder
+    .add({ captureView: () => captureCurrentViewAsPreset() }, 'captureView')
+    .name('获取当前视角')
+  toolsFolder.add(capturedViewInfo, 'position').name('视角位置').listen().disable()
+  toolsFolder.add(capturedViewInfo, 'target').name('视角目标').listen().disable()
+  toolsFolder
+    .add({ exportScene: () => exportSceneConfigFile() }, 'exportScene')
+    .name('导出场景配置')
+  toolsFolder
+    .add({ importScene: () => void importSceneConfigFile() }, 'importScene')
+    .name('导入场景配置')
+  toolsFolder
+    .add({ exportPatch: () => exportMaterialPatchPackage() }, 'exportPatch')
+    .name('导出材质补丁包')
+  toolsFolder
+    .add({ importPatch: () => void importMaterialPatchPackage() }, 'importPatch')
+    .name('导入材质补丁包')
+  syncCapturedViewInfoFromPreset()
+
+  if (dxTerrainGrade) {
+    const dx = dxTerrainGrade
+    const dxParams = {
+      strength: Number(dx.params.strength.value),
+      warmth: Number(dx.params.warmth.value),
+      saturationBoost: Number(dx.params.saturationBoost.value),
+      vibranceBoost: Number(dx.params.vibranceBoost.value),
+      chalkCrush: Number(dx.params.chalkCrush.value),
+      contrast: Number(dx.params.contrast.value),
+      hueShift: Number(dx.params.hueShift.value)
+    }
+    const dxFolder = gui.addFolder('DX地形调色')
+    dxFolder
+      .add(dxParams, 'strength', 0, 1, 0.01)
+      .name('强度')
+      .onChange((value: number) => {
+        dx.params.strength.value = value
+      })
+    dxFolder
+      .add(dxParams, 'warmth', 0, 1, 0.01)
+      .name('暖色')
+      .onChange((value: number) => {
+        dx.params.warmth.value = value
+      })
+    dxFolder
+      .add(dxParams, 'saturationBoost', 0.5, 2.5, 0.01)
+      .name('饱和度')
+      .onChange((value: number) => {
+        dx.params.saturationBoost.value = value
+      })
+    dxFolder
+      .add(dxParams, 'vibranceBoost', -0.5, 1, 0.01)
+      .name('自然饱和')
+      .onChange((value: number) => {
+        dx.params.vibranceBoost.value = value
+      })
+    dxFolder
+      .add(dxParams, 'chalkCrush', 0, 1, 0.01)
+      .name('去灰白')
+      .onChange((value: number) => {
+        dx.params.chalkCrush.value = value
+      })
+    dxFolder
+      .add(dxParams, 'contrast', 0.7, 1.6, 0.01)
+      .name('对比度')
+      .onChange((value: number) => {
+        dx.params.contrast.value = value
+      })
+    dxFolder
+      .add(dxParams, 'hueShift', -0.2, 0.2, 0.005)
+      .name('色相')
+      .onChange((value: number) => {
+        dx.params.hueShift.value = value
+      })
+  }
+
+  if (modelGroup) {
+    addModelMaterialFolder(gui, modelGroup)
+  }
+
   debugGui = gui
+}
+
+/** Live PBR edits for materials brought in by the intervention pass. */
+function addModelMaterialFolder(gui: GUI, root: THREE.Object3D) {
+  // DX tiles have their own grade panel; keep this list for everything else.
+  const materials = collectModelMaterials(root).filter(
+    (material) => !/^M_MS_DX_/.test(material.name || '')
+  )
+  if (materials.length === 0) return
+
+  const folder = gui.addFolder(`模型材质（${materials.length}）`)
+
+  for (let i = 0; i < materials.length; i++) {
+    const material = materials[i]
+    const fields = readEditableMaterial(material)
+    const label = fields.name === '(unnamed)' ? `材质 ${i + 1}` : fields.name
+    const matFolder = folder.addFolder(label)
+
+    matFolder
+      .addColor(fields, 'color')
+      .name('颜色')
+      .onChange((value: string) => writeEditableMaterial(material, { color: value }))
+    matFolder
+      .add(fields, 'roughness', 0, 1, 0.01)
+      .name('粗糙度')
+      .onChange((value: number) => writeEditableMaterial(material, { roughness: value }))
+    matFolder
+      .add(fields, 'metalness', 0, 1, 0.01)
+      .name('金属度')
+      .onChange((value: number) => writeEditableMaterial(material, { metalness: value }))
+    matFolder
+      .addColor(fields, 'emissive')
+      .name('自发光')
+      .onChange((value: string) => writeEditableMaterial(material, { emissive: value }))
+    matFolder
+      .add(fields, 'emissiveIntensity', 0, 5, 0.01)
+      .name('自发光强度')
+      .onChange((value: number) => writeEditableMaterial(material, { emissiveIntensity: value }))
+    matFolder
+      .add(fields, 'opacity', 0, 1, 0.01)
+      .name('不透明度')
+      .onChange((value: number) => {
+        writeEditableMaterial(material, {
+          opacity: value,
+          transparent: value < 0.999 || fields.transparent
+        })
+      })
+    matFolder
+      .add(fields, 'envMapIntensity', 0, 3, 0.01)
+      .name('环境反射')
+      .onChange((value: number) => writeEditableMaterial(material, { envMapIntensity: value }))
+  }
 }
 
 function loadWaterNormalMaps() {
@@ -911,6 +1896,12 @@ function loadModel(loader: GLTFLoader, url: string, signal: AbortSignal): Promis
 async function loadAllModels() {
   if (!scene || disposed) return
 
+  loadingStage.value = '读取材质配置…'
+  loadingProgress.value = 0.04
+  progressText.value = '正在读取材质配置…'
+  await loadDefaultMaterialConfig()
+  if (disposed) return
+
   modelGroup = new THREE.Group()
   modelGroup.name = 'LoadedModels'
   scene.add(modelGroup)
@@ -924,26 +1915,32 @@ async function loadAllModels() {
 
   if (urls.length === 0) {
     progressText.value = '未在 public/models 下找到可加载的 .glb/.gltf 模型。'
+    loadingStage.value = '未找到模型'
+    loadingProgress.value = 1
     if (scene.fog instanceof THREE.Fog) {
       scene.fog.near = 50
       scene.fog.far = 500
     }
+    sceneLoading.value = false
     return
   }
 
   for (let i = 0; i < urls.length; i++) {
     if (disposed || abortController?.signal.aborted) break
     const url = urls[i]
-    progressText.value = `正在加载 ${i + 1}/${urls.length}：${url}`
+    const fileName = modelNameFromUrl(url)
+    loadingStage.value = `装载地形 ${i + 1}/${urls.length}`
+    progressText.value = `正在加载 ${i + 1}/${urls.length}：${fileName}`
+    loadingProgress.value = 0.08 + (i / urls.length) * 0.72
     try {
       const model = await loadModel(loader, url, abortController!.signal)
       if (disposed || abortController?.signal.aborted) {
         disposeObjectResources(model)
         break
       }
+      tagImportedModel(model, url)
       if (isWaterModelUrl(url) && waterNormalMap0 && waterNormalMap1 && !reservoirWater) {
         // The water sets up its own surfaces, including their shadow flags.
-        // The clouds load later; until then their mirror image is empty sky.
         cloudMirror ??= createCloudMirror()
         reservoirWater = createReservoirWater({
           source: model,
@@ -951,14 +1948,19 @@ async function loadAllModels() {
           skyCover: cloudMirror.sample,
           renderOrder: WATER_RENDER_ORDER
         })
+        snapshotModelMaterials(model, url, modelNameFromUrl(url))
+        bindCloudMirrorToWater()
       } else {
         setModelShadowFlags(model, url)
-        scaleModelEmissive(model)
+        interveneImportedModel(model, url)
       }
       if (isTreeZoneModelUrl(url)) {
         treeZoneRoot = model
       }
       modelGroup.add(model)
+      // Fade while the next fetch starts, so arrival stays soft without serial delay.
+      void fadeInObject(model)
+      loadingProgress.value = 0.08 + ((i + 1) / urls.length) * 0.72
     } catch (err) {
       if (abortController?.signal.aborted || disposed) break
       console.error(`模型加载失败: ${url}`, err)
@@ -970,18 +1972,39 @@ async function loadAllModels() {
 
   if (!disposed && !abortController?.signal.aborted) {
     // setupGroundForModels()
-    fitCameraToGroup(modelGroup)
-    // Add trees only after the models are loaded, centered and the camera is fitted.
-    await setupVolumeCloudLayer()
-    setupBacklightVeil()
+    loadingStage.value = '布置植被…'
+    loadingProgress.value = 0.84
     setupTreeScatter()
+    setupModelPicking()
+    // Re-apply after water / clouds / DX grade exist so late fields stick.
+    if (loadedSceneConfig) applySceneConfig(loadedSceneConfig)
     setupDebugPanel()
+
+    // Models first — fade the mist card, then dive so the pierce is visible.
+    loadingStage.value = '穿过云层…'
+    loadingProgress.value = 0.92
+    progressText.value = '模型已就绪，正在穿过云层进入预设视角…'
+    sceneLoading.value = false
+    await new Promise((r) => setTimeout(r, 420))
+    if (disposed) return
+    await flyThroughCloudsToPreset()
+    if (disposed) return
+
+    loadingProgress.value = 1
+    loadingStage.value = '就绪'
+
     const treeCount = treeScatter?.count ?? 0
+    const notes: string[] = []
+    if (materialConfigFileUrl) notes.push(`材质配置 ${materialConfigFileRules.length} 条`)
+    if (loadedSceneConfigUrl) notes.push('场景配置')
+    const configNote = notes.length ? `，已应用${notes.join(' / ')}` : ''
     if (failures.length > 0) {
-      progressText.value = `加载完成：成功 ${urls.length - failures.length}/${urls.length}，失败 ${failures.length} 个，已布置 ${treeCount} 棵树。`
+      progressText.value = `加载完成：成功 ${urls.length - failures.length}/${urls.length}，失败 ${failures.length} 个，已布置 ${treeCount} 棵树${configNote}。`
     } else {
-      progressText.value = `加载完成：共 ${urls.length} 个模型，已布置 ${treeCount} 棵树。`
+      progressText.value = `加载完成：共 ${urls.length} 个模型，已布置 ${treeCount} 棵树${configNote}。`
     }
+  } else {
+    sceneLoading.value = false
   }
 }
 
@@ -1019,13 +2042,9 @@ async function initScene() {
     scene = new THREE.Scene()
 
     camera = new THREE.PerspectiveCamera(50, clientWidth / clientHeight || 1, 0.1, 100000)
-    camera.position.set(10, 10, 10)
-
     controls = new OrbitControls(camera, renderer.domElement)
     controls.enableDamping = true
     controls.dampingFactor = 0.08
-    controls.target.set(0, 0, 0)
-    controls.update()
 
     setupAtmosphere()
 
@@ -1037,11 +2056,21 @@ async function initScene() {
     renderPipeline = new THREE.RenderPipeline(renderer)
     rebuildPipelineOutput()
 
+    // Scene config may override intro / lighting before the first frame.
+    loadingStage.value = '读取场景配置…'
+    progressText.value = '正在读取场景配置…'
+    await loadDefaultSceneConfig()
+    if (disposed) return
+    if (loadedSceneConfig) applySceneConfig(loadedSceneConfig)
+
+    // Sky first: park above the cloud deck so the later dive has somewhere to fall from.
+    applyCameraView(INTRO_VIEW)
+    applyFogForView()
+
     resizeHandler = onResize
     window.addEventListener('resize', resizeHandler)
 
     const animate = () => {
-      // 仅更新控制器并渲染，不对场景物体做任何自动旋转/位移动画
       controls?.update()
       updateAtmosphereLightShadow()
       if (renderer && scene && camera) {
@@ -1049,6 +2078,7 @@ async function initScene() {
         if (frameLastTime === 0) frameLastTime = now
         const dt = Math.min((now - frameLastTime) / 1000, 0.1)
         frameLastTime = now
+        updateCameraFlight(dt)
         if (reservoirWater) reservoirWater.update(dt)
         if (volumeCloud) volumeCloud.update(dt, camera.position.y)
         if (backlightVeil) backlightVeil.update(camera, dt)
@@ -1062,15 +2092,28 @@ async function initScene() {
     }
     animate()
 
+    // Sky is drawing; keep the soft scene loader until the pierce-in finishes.
     loading.value = false
+    sceneLoading.value = true
+    loadingStage.value = '铺陈云层…'
+    loadingProgress.value = 0.02
+    progressText.value = '环境已就绪，正在布置云层…'
     loadWaterNormalMaps()
     abortController = new AbortController()
+
+    await setupVolumeCloudLayer()
+    if (disposed) return
+    setupBacklightVeil()
+    if (loadedSceneConfig) applySceneConfig(loadedSceneConfig)
+    loadingStage.value = '装载模型…'
+    progressText.value = '正在加载模型…'
     await loadAllModels()
   } catch (err) {
     console.error(err)
     errorMessage.value =
       'WebGPU 初始化或模型加载流程启动失败。请确认浏览器已启用 WebGPU 且显卡驱动正常，然后刷新页面重试。'
     loading.value = false
+    sceneLoading.value = false
   }
 }
 
@@ -1081,6 +2124,10 @@ onMounted(() => {
 onBeforeUnmount(() => {
   disposed = true
   abortController?.abort()
+  if (cameraFlight) {
+    cameraFlight.resolve()
+    cameraFlight = null
+  }
   if (animationId) cancelAnimationFrame(animationId)
   if (resizeHandler) window.removeEventListener('resize', resizeHandler)
 
@@ -1110,12 +2157,15 @@ onBeforeUnmount(() => {
     backlightVeil = null
   }
   frameLastTime = 0
-  if (treeScatter) {
-    scene?.remove(treeScatter.group)
-    treeScatter.dispose()
-    treeScatter = null
-  }
+  disposeTreeScatter()
   treeZoneRoot = null
+  materialIntervention = null
+  dxTerrainGrade = null
+  materialConfigFileRules = []
+  materialConfigFileUrl = null
+  loadedSceneConfig = null
+  loadedSceneConfigUrl = null
+  teardownModelPicking()
   if (debugGui) {
     debugGui.destroy()
     debugGui = null
@@ -1194,9 +2244,29 @@ onBeforeUnmount(() => {
 
 <template>
   <div ref="containerRef" class="scene-root">
-    <div v-if="loading && !errorMessage" class="overlay">正在初始化 WebGPU 场景…</div>
-    <div v-else-if="errorMessage" class="overlay error">{{ errorMessage }}</div>
-    <div v-else class="status-panel">
+    <div v-if="loading && !errorMessage" class="boot-overlay">
+      <div class="boot-mark"></div>
+      <p>正在初始化 WebGPU…</p>
+    </div>
+
+    <Transition name="mist">
+      <div v-if="sceneLoading && !errorMessage && !loading" class="scene-loader" aria-live="polite">
+        <div class="scene-loader__veil"></div>
+        <div class="scene-loader__grain"></div>
+        <div class="scene-loader__content">
+          <p class="scene-loader__eyebrow">米市水库</p>
+          <h1 class="scene-loader__title">云上入场</h1>
+          <p class="scene-loader__stage">{{ loadingStage }}</p>
+          <div class="scene-loader__track" aria-hidden="true">
+            <div class="scene-loader__fill" :style="{ width: `${Math.round(loadingProgress * 100)}%` }"></div>
+          </div>
+          <p class="scene-loader__percent">{{ Math.round(loadingProgress * 100) }}%</p>
+        </div>
+      </div>
+    </Transition>
+
+    <div v-if="errorMessage" class="overlay error">{{ errorMessage }}</div>
+    <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying" class="status-panel">
       <div class="status-text">{{ progressText }}</div>
       <div v-if="failedModels.length" class="status-error">
         <div>以下模型加载失败（已跳过，其余模型继续加载）：</div>
@@ -1205,7 +2275,7 @@ onBeforeUnmount(() => {
         </ul>
       </div>
     </div>
-    <div v-if="!loading && !errorMessage" class="stats-panel">
+    <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying" class="stats-panel">
       <div class="stats-row"><span>帧率</span><span>{{ statsFps }} FPS</span></div>
       <div class="stats-row"><span>帧时间</span><span>{{ statsFrameMs }} ms</span></div>
       <div class="stats-row"><span>三角面</span><span>{{ statsTriangles }}</span></div>
@@ -1214,21 +2284,188 @@ onBeforeUnmount(() => {
       <div class="stats-row"><span>贴图数量</span><span>{{ statsTextures }}</span></div>
       <div class="stats-row"><span>显存占用（估算）</span><span>{{ statsVram }}</span></div>
     </div>
+    <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying && pickedModelName" class="pick-panel">
+      <div class="pick-title">已拾取</div>
+      <div class="pick-row"><span>模型</span><span>{{ pickedModelName }}</span></div>
+      <div class="pick-row"><span>网格</span><span>{{ pickedMeshName }}</span></div>
+      <div class="pick-row"><span>材质</span><span>{{ pickedMaterialName }}</span></div>
+    </div>
   </div>
 </template>
 
 <style scoped>
+@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600&family=Noto+Sans+SC:wght@300;400;500&display=swap');
+
 .scene-root {
   position: relative;
   width: 100vw;
   height: 100vh;
   overflow: hidden;
+  --mist: #d7e6ef;
+  --ink: #102029;
+  --lake: #2f6f7e;
+  --foam: #f3f7f4;
 }
 
 .scene-root :deep(canvas) {
   display: block;
   width: 100%;
   height: 100%;
+}
+
+.boot-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: grid;
+  place-content: center;
+  gap: 18px;
+  background:
+    radial-gradient(ellipse 80% 60% at 50% 40%, #1c3a45 0%, #0b151a 70%);
+  color: var(--foam);
+  font-family: 'Noto Sans SC', sans-serif;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  font-size: 12px;
+}
+
+.boot-mark {
+  width: 42px;
+  height: 42px;
+  margin: 0 auto;
+  border: 1px solid rgba(243, 247, 244, 0.35);
+  border-radius: 50%;
+  border-top-color: #7eb6c4;
+  animation: spin 0.9s linear infinite;
+}
+
+.scene-loader {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  display: grid;
+  place-items: end stretch;
+  pointer-events: none;
+}
+
+.scene-loader__veil {
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(180deg, rgba(8, 18, 24, 0.15) 0%, rgba(8, 18, 24, 0.08) 35%, rgba(8, 18, 24, 0.55) 100%),
+    radial-gradient(ellipse 90% 50% at 50% 100%, rgba(47, 111, 126, 0.35), transparent 70%);
+}
+
+.scene-loader__grain {
+  position: absolute;
+  inset: 0;
+  opacity: 0.12;
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.55'/%3E%3C/svg%3E");
+  mix-blend-mode: soft-light;
+}
+
+.scene-loader__content {
+  position: relative;
+  z-index: 1;
+  width: min(420px, calc(100vw - 48px));
+  margin: 0 auto 48px;
+  padding: 28px 28px 24px;
+  border: 1px solid rgba(243, 247, 244, 0.18);
+  background: rgba(10, 22, 28, 0.42);
+  backdrop-filter: blur(14px);
+  color: var(--foam);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.28);
+}
+
+.scene-loader__eyebrow {
+  margin: 0 0 8px;
+  font-family: 'Noto Sans SC', sans-serif;
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0.42em;
+  text-indent: 0.42em;
+  text-transform: uppercase;
+  color: rgba(243, 247, 244, 0.62);
+}
+
+.scene-loader__title {
+  margin: 0 0 18px;
+  font-family: 'Cormorant Garamond', 'Noto Sans SC', serif;
+  font-size: clamp(34px, 5vw, 46px);
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  line-height: 1;
+}
+
+.scene-loader__stage {
+  margin: 0 0 16px;
+  min-height: 1.4em;
+  font-family: 'Noto Sans SC', sans-serif;
+  font-size: 13px;
+  font-weight: 300;
+  letter-spacing: 0.08em;
+  color: rgba(243, 247, 244, 0.82);
+}
+
+.scene-loader__track {
+  position: relative;
+  height: 2px;
+  background: rgba(243, 247, 244, 0.16);
+  overflow: hidden;
+}
+
+.scene-loader__fill {
+  position: relative;
+  height: 100%;
+  width: 0;
+  background: linear-gradient(90deg, #5f97a5, #d7ebe6 70%, #f5faf8);
+  transition: width 0.35s ease;
+  box-shadow: 0 0 16px rgba(126, 182, 196, 0.55);
+}
+
+.scene-loader__fill::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.55), transparent);
+  transform: translateX(-120%);
+  animation: shimmer 1.6s ease-in-out infinite;
+}
+
+.scene-loader__percent {
+  margin: 10px 0 0;
+  font-family: 'Noto Sans SC', sans-serif;
+  font-size: 11px;
+  letter-spacing: 0.28em;
+  color: rgba(243, 247, 244, 0.55);
+}
+
+.mist-enter-active,
+.mist-leave-active {
+  transition: opacity 1.1s ease, transform 1.1s ease;
+}
+
+.mist-enter-from,
+.mist-leave-to {
+  opacity: 0;
+  transform: translateY(18px);
+}
+
+.mist-leave-active .scene-loader__veil {
+  transition: opacity 1.1s ease;
+  opacity: 0;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes shimmer {
+  to {
+    transform: translateX(120%);
+  }
 }
 
 .overlay {
@@ -1248,6 +2485,7 @@ onBeforeUnmount(() => {
 
 .overlay.error {
   color: #ffd7d7;
+  z-index: 40;
 }
 
 .status-panel {
@@ -1307,5 +2545,38 @@ onBeforeUnmount(() => {
 
 .stats-row span:last-child {
   text-align: right;
+}
+
+.pick-panel {
+  position: absolute;
+  right: 16px;
+  top: 210px;
+  min-width: 220px;
+  max-width: min(360px, calc(100vw - 32px));
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(17, 19, 24, 0.78);
+  color: #f5f7fa;
+  font-size: 13px;
+  line-height: 1.5;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.pick-title {
+  margin-bottom: 6px;
+  font-weight: 600;
+  color: #9ed0ff;
+}
+
+.pick-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.pick-row span:last-child {
+  text-align: right;
+  word-break: break-all;
 }
 </style>

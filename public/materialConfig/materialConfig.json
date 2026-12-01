@@ -1,0 +1,263 @@
+{
+  "version": 1,
+  "kind": "material-patch-package",
+  "exportedAt": "2026-12-01T08:10:49.204Z",
+  "patches": [
+    {
+      "id": "patch-SM_MS_DaBa-Navisworks_material8",
+      "match": {
+        "model": "SM_MS_DaBa",
+        "material": "Navisworks material8"
+      },
+      "patch": {
+        "color": "#ffffff",
+        "roughness": 0,
+        "metalness": 0,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_MS_DaBa-Navisworks_material6",
+      "match": {
+        "model": "SM_MS_DaBa",
+        "material": "Navisworks material6"
+      },
+      "patch": {
+        "color": "#f86676",
+        "roughness": 0,
+        "metalness": 0,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_MS_DaBa-Material_#141",
+      "match": {
+        "model": "SM_MS_DaBa",
+        "material": "Material #141"
+      },
+      "patch": {
+        "color": "#5c72d9",
+        "roughness": 0.2,
+        "metalness": 0.400000005960464,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_MS_DaBa-Material_#140",
+      "match": {
+        "model": "SM_MS_DaBa",
+        "material": "Material #140"
+      },
+      "patch": {
+        "color": "#46ef25",
+        "roughness": 0.67,
+        "metalness": 0.400000005960464,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_MS_DaBa-Navisworks_material7",
+      "match": {
+        "model": "SM_MS_DaBa",
+        "material": "Navisworks material7"
+      },
+      "patch": {
+        "color": "#5c72d9",
+        "roughness": 0.196116134524345,
+        "metalness": 0.400000005960464,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_MS_FC-M_TL",
+      "match": {
+        "model": "SM_MS_FC",
+        "material": "M_TL"
+      },
+      "patch": {
+        "color": "#8c8c8c",
+        "roughness": 0.70710676908493,
+        "metalness": 0.400000005960464,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_DaoLu-19_Default_7403",
+      "match": {
+        "model": "SM_DaoLu",
+        "material": "19_Default_7403"
+      },
+      "patch": {
+        "color": "#8c8c8c",
+        "roughness": 0.70710676908493,
+        "metalness": 0.400000005960464,
+        "emissive": "#ff0000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_DaoLu-wq19",
+      "match": {
+        "model": "SM_DaoLu",
+        "material": "wq19"
+      },
+      "patch": {
+        "color": "#6b6b6b",
+        "roughness": 0.70710676908493,
+        "metalness": 0.400000005960464,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_DaoLu-qwwe20",
+      "match": {
+        "model": "SM_DaoLu",
+        "material": "qwwe20"
+      },
+      "patch": {
+        "color": "#6b6b6b",
+        "roughness": 0.70710676908493,
+        "metalness": 0.400000005960464,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_DaoLu-qweqed_21",
+      "match": {
+        "model": "SM_DaoLu",
+        "material": "qweqed_21"
+      },
+      "patch": {
+        "color": "#6b6b6b",
+        "roughness": 0.70710676908493,
+        "metalness": 0.400000005960464,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_DaoLu-Standard_22",
+      "match": {
+        "model": "SM_DaoLu",
+        "material": "Standard_22"
+      },
+      "patch": {
+        "color": "#5e5e5e",
+        "roughness": 0.70710676908493,
+        "metalness": 0.400000005960464,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_DaoLu-Standard_23",
+      "match": {
+        "model": "SM_DaoLu",
+        "material": "Standard_23"
+      },
+      "patch": {
+        "color": "#666666",
+        "roughness": 0.70710676908493,
+        "metalness": 0.400000005960464,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_DaoLu-Stqweqrd_24",
+      "match": {
+        "model": "SM_DaoLu",
+        "material": "Stqweqrd_24"
+      },
+      "patch": {
+        "color": "#6e6e6e",
+        "roughness": 0.70710676908493,
+        "metalness": 0.400000005960464,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_MS_DaBa-Navisworks_material3",
+      "match": {
+        "model": "SM_MS_DaBa",
+        "material": "Navisworks material3"
+      },
+      "patch": {
+        "color": "#7d7d7d",
+        "roughness": 0.196116134524345,
+        "metalness": 0.400000005960464,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_MS_DaBa-Standard_19",
+      "match": {
+        "model": "SM_MS_DaBa",
+        "material": "Standard_19"
+      },
+      "patch": {
+        "color": "#c1bebe",
+        "roughness": 0.70710676908493,
+        "metalness": 0.400000005960464,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_MS_DaBa-Standard_20",
+      "match": {
+        "model": "SM_MS_DaBa",
+        "material": "Standard_20"
+      },
+      "patch": {
+        "color": "#808080",
+        "roughness": 0.70710676908493,
+        "metalness": 0.400000005960464,
+        "emissive": "#000000",
+        "emissiveIntensity": 0.12,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    }
+  ]
+}
