@@ -14,12 +14,15 @@ import {
 } from 'three/tsl'
 import { CENTER, MeshBVH } from 'three-mesh-bvh'
 import { Billboard, Tree } from '@dgreenheck/ez-tree'
+import { thinFoliagePlacements, type FoliagePlacement } from './FoliagePoints'
 
 /**
  * Instanced LOD tree field.
  *
- * Random tree scattering on a terrain surface with instanced LOD batches,
- * spatial chunking, chunk-level frustum culling, and per-instance dirty updates.
+ * Trees come from authored points (position, quaternion, scale) when those are
+ * supplied. Otherwise they are scattered at random on a terrain surface.
+ * Either way the field is drawn as instanced LOD batches with spatial chunking,
+ * chunk-level frustum culling, and per-instance dirty updates.
  *
  * Surface sampling uses three-mesh-bvh: candidates are ray-cast straight down
  * into the target model; a miss means the candidate is in empty space and a new
@@ -48,6 +51,9 @@ const TREE_SPECIES: TreeSpecies[] = [
   { preset: 'Aspen Small', weight: 0.24, heightFactor: 0.82 }
 ]
 
+/** Authored points closer than this are dropped. 8 m keeps every exported point. */
+const PLACEMENT_MIN_SPACING = 8
+
 interface LodDetail {
   sectionStride?: number
   segmentFactor?: number
@@ -61,36 +67,40 @@ interface LodLevel {
   detail: LodDetail
 }
 
-/** Four LOD levels; distances are camera-to-instance world units. */
+/**
+ * Four LOD levels; distances are camera-to-instance world units.
+ * Far levels keep very few leaves. Full meshes exist only up close.
+ */
 const LOD_LEVELS: LodLevel[] = [
   { distance: 0, detail: {} },
   {
-    distance: 300,
-    detail: { sectionStride: 3, segmentFactor: 0.7, leafStride: 2, leafScale: 1.9 }
+    distance: 80,
+    detail: { sectionStride: 4, segmentFactor: 0.45, leafStride: 4, leafScale: 2.2 }
   },
   {
-    distance: 800,
+    distance: 220,
     detail: {
-      sectionStride: 6,
-      segmentFactor: 0.4,
-      leafStride: 2,
-      leafScale: 2.5,
+      sectionStride: 12,
+      segmentFactor: 0.2,
+      leafStride: 12,
+      leafScale: 4,
       billboard: Billboard.Single
     }
   },
   {
-    distance: 1600,
+    distance: 550,
     detail: {
-      sectionStride: 8,
-      segmentFactor: 0.3,
-      leafStride: 2,
-      leafScale: 3.2,
+      sectionStride: 32,
+      segmentFactor: 0.12,
+      leafStride: 48,
+      leafScale: 8,
       billboard: Billboard.Single
     }
   }
 ]
 
-const SHADOW_LOD_LEVELS = 2
+/** Only the nearest trunk LOD casts shadows. Leaf alpha-test shadows are skipped. */
+const SHADOW_LOD_LEVELS = 1
 
 const LOD_HYSTERESIS = 0.05
 const MAX_SURFACE_NORMAL_Y = 0.55
@@ -102,11 +112,16 @@ const TARGET_TREES_PER_CHUNK = 300
 const MAX_CHUNK_GRID = 4
 
 export interface TreeScatterOptions {
-  /** Model root whose surface receives the trees (e.g. SM_MS_ZS_A_bc.glb). */
-  target: THREE.Object3D
-  /** Optional water meshes; candidates below the water surface are rejected. */
+  /** Model root whose surface receives randomly scattered trees. */
+  target?: THREE.Object3D
+  /**
+   * Authored instances. When this list is non-empty it replaces random
+   * surface sampling. Each entry is a world position, rotation and scale.
+   */
+  placements?: FoliagePlacement[]
+  /** Optional water meshes; random candidates below the water surface are rejected. */
   waterObstacles?: THREE.Object3D[]
-  /** Number of trees to place. */
+  /** Number of trees to place when scattering at random. */
   count?: number
   /** Deterministic seed for species choice, positions, rotation and scale. */
   seed?: number
@@ -146,6 +161,10 @@ export interface TreeScatterHandle {
   setWindStrength: (value: number) => void
   setWindFrequency: (value: number) => void
   setCastShadow: (value: boolean) => void
+  /** Multiply each species' leaf color. White leaves the original colors. */
+  setLeafColor: (value: string) => void
+  /** Multiply each species' bark color. White leaves the original colors. */
+  setBarkColor: (value: string) => void
   update: (camera: THREE.Camera, elapsedSeconds: number) => void
   dispose: () => void
 }
@@ -167,7 +186,14 @@ interface TreeTemplate {
   geometries: GeometryPair[]
   barkMaterial: THREE.Material | THREE.Material[]
   leafMaterial: THREE.Material | THREE.Material[]
+  barkColors: TintedColor[]
+  leafColors: TintedColor[]
   baseScale: number
+}
+
+interface TintedColor {
+  material: THREE.Material
+  baseColor: THREE.Color
 }
 
 interface TreeSpot {
@@ -175,7 +201,7 @@ interface TreeSpot {
   position: THREE.Vector3
   quaternion: THREE.Quaternion
   /** Placement scale before the live global multiplier. */
-  baseScale: number
+  baseScale: THREE.Vector3
   scale: THREE.Vector3
   /** Current LOD bucket. -1 until the first assignment. */
   level: number
@@ -394,6 +420,23 @@ function createInstancedLeafMaterial(
   return material
 }
 
+function tintTargets(material: THREE.Material | THREE.Material[]): TintedColor[] {
+  const list = Array.isArray(material) ? material : [material]
+  const targets: TintedColor[] = []
+  for (const item of list) {
+    const color = (item as THREE.MeshStandardMaterial).color
+    if (color?.isColor) targets.push({ material: item, baseColor: color.clone() })
+  }
+  return targets
+}
+
+function applyColorTint(targets: TintedColor[], tint: THREE.Color) {
+  for (const target of targets) {
+    const color = (target.material as THREE.MeshStandardMaterial).color
+    color.copy(target.baseColor).multiply(tint)
+  }
+}
+
 function buildTemplate(species: TreeSpecies, targetHeight: number): TreeTemplate {
   // One host tree per species owns the bark/leaf materials and the skeleton.
   // Never call generate()/loadPreset() again after this point.
@@ -428,6 +471,8 @@ function buildTemplate(species: TreeSpecies, targetHeight: number): TreeTemplate
     geometries,
     barkMaterial: tree.branchesMesh.material,
     leafMaterial: instancedLeafMaterial,
+    barkColors: tintTargets(tree.branchesMesh.material),
+    leafColors: tintTargets(instancedLeafMaterial),
     baseScale
   }
 }
@@ -435,6 +480,7 @@ function buildTemplate(species: TreeSpecies, targetHeight: number): TreeTemplate
 export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandle {
   const {
     target,
+    placements,
     waterObstacles = [],
     count = 3000,
     seed = 20261112,
@@ -445,6 +491,19 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     castShadow: initialCastShadow = true,
     visible: initialVisible = true
   } = options
+
+  const usePlacements = (placements?.length ?? 0) > 0
+  const keptPlacements =
+    usePlacements && placements
+      ? thinFoliagePlacements(placements, PLACEMENT_MIN_SPACING)
+      : null
+  if (keptPlacements && placements && keptPlacements.length < placements.length) {
+    console.info(
+      `植被：${placements.length} 个点位，水平间距 ${PLACEMENT_MIN_SPACING} 米，保留 ${keptPlacements.length} 棵（松、橡、白杨）。`
+    )
+  }
+  const speciesCatalog = TREE_SPECIES
+  const requestedCount = keptPlacements ? keptPlacements.length : count
 
   const runtime: TreeScatterRuntimeParams = {
     visible: initialVisible,
@@ -464,7 +523,7 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
       group,
       count: 0,
       seed,
-      requestedCount: count,
+      requestedCount,
       params: runtime,
       setVisible: (value) => {
         runtime.visible = value
@@ -482,83 +541,105 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
       setCastShadow: (value) => {
         runtime.castShadow = value
       },
+      setLeafColor: () => {},
+      setBarkColor: () => {},
       update: () => {},
       dispose: () => {}
     }
   }
 
-  const box = new THREE.Box3().setFromObject(target)
-  if (box.isEmpty()) {
-    return emptyHandle()
-  }
+  if (!usePlacements && !target) return emptyHandle()
 
-  const targetHeight = Math.max((box.max.y - box.min.y) * 0.12, 20)
-  const templates = TREE_SPECIES.map((species) => buildTemplate(species, targetHeight))
-  const speciesPlan = buildSpeciesPlan(count, random)
-  const patches = buildSurfacePatches(target)
-  const sampleSurface = createSurfaceSampler(patches, box)
+  const box = !usePlacements && target ? new THREE.Box3().setFromObject(target) : null
+  if (box?.isEmpty()) return emptyHandle()
 
-  const rayWidth = Math.max(box.max.x - box.min.x, 1)
-  const rayDepth = Math.max(box.max.z - box.min.z, 1)
-  const minSpacing = Math.sqrt((rayWidth * rayDepth) / Math.max(count, 1)) * 0.35
-  const minSpacingSq = minSpacing * minSpacing
-
-  const waterRaycaster = new THREE.Raycaster()
-  waterRaycaster.far = Math.max(box.max.y - box.min.y, 1) * 4
-  const topY = box.max.y + Math.max(box.max.y - box.min.y, 1) * 0.05
-
+  const targetHeight = box ? Math.max((box.max.y - box.min.y) * 0.12, 20) : 1
+  const templates = speciesCatalog.map((species) => buildTemplate(species, targetHeight))
   const spots: TreeSpot[] = []
-  const placedPositions: THREE.Vector3[] = []
 
-  for (let i = 0; i < speciesPlan.length; i++) {
-    let accepted = false
-
-    for (let attempt = 0; attempt < maxAttemptsPerTree && !accepted; attempt++) {
-      const sample = sampleSurface(random)
-      if (!sample) continue
-      if (sample.normal.y < MAX_SURFACE_NORMAL_Y) continue
-      if (isSubmerged(sample.point, topY, waterObstacles, waterRaycaster)) continue
-
-      let tooClose = false
-      for (const other of placedPositions) {
-        if (other.distanceToSquared(sample.point) < minSpacingSq) {
-          tooClose = true
-          break
-        }
-      }
-      if (tooClose) continue
-
-      const template = templates[speciesPlan[i]]
-      const scaleJitter = 0.85 + random() * 0.35
-      const baseScale = template.baseScale * scaleJitter
-      const uniformScale = baseScale * runtime.scale
-      const quaternion = new THREE.Quaternion().setFromAxisAngle(UP, random() * Math.PI * 2)
-      const position = sample.point.clone()
-      position.y -= Math.min(uniformScale * 0.02, 0.8)
-
+  if (keptPlacements) {
+    const speciesPlan = buildSpeciesPlan(keptPlacements.length, random)
+    for (let i = 0; i < keptPlacements.length; i++) {
+      const placement = keptPlacements[i]
+      const baseScale = placement.scale.clone()
       spots.push({
         speciesIndex: speciesPlan[i],
-        position,
-        quaternion,
+        position: placement.position.clone(),
+        quaternion: placement.quaternion.clone(),
         baseScale,
-        scale: new THREE.Vector3(uniformScale, uniformScale, uniformScale),
+        scale: baseScale.clone().multiplyScalar(runtime.scale),
         level: -1,
         slot: -1,
         chunk: null
       })
-      placedPositions.push(sample.point)
-      accepted = true
+    }
+  } else if (box && target) {
+    const speciesPlan = buildSpeciesPlan(count, random)
+    const patches = buildSurfacePatches(target)
+    const sampleSurface = createSurfaceSampler(patches, box)
+
+    const rayWidth = Math.max(box.max.x - box.min.x, 1)
+    const rayDepth = Math.max(box.max.z - box.min.z, 1)
+    const minSpacing = Math.sqrt((rayWidth * rayDepth) / Math.max(count, 1)) * 0.35
+    const minSpacingSq = minSpacing * minSpacing
+
+    const waterRaycaster = new THREE.Raycaster()
+    waterRaycaster.far = Math.max(box.max.y - box.min.y, 1) * 4
+    const topY = box.max.y + Math.max(box.max.y - box.min.y, 1) * 0.05
+    const placedPositions: THREE.Vector3[] = []
+
+    for (let i = 0; i < speciesPlan.length; i++) {
+      let accepted = false
+
+      for (let attempt = 0; attempt < maxAttemptsPerTree && !accepted; attempt++) {
+        const sample = sampleSurface(random)
+        if (!sample) continue
+        if (sample.normal.y < MAX_SURFACE_NORMAL_Y) continue
+        if (isSubmerged(sample.point, topY, waterObstacles, waterRaycaster)) continue
+
+        let tooClose = false
+        for (const other of placedPositions) {
+          if (other.distanceToSquared(sample.point) < minSpacingSq) {
+            tooClose = true
+            break
+          }
+        }
+        if (tooClose) continue
+
+        const template = templates[speciesPlan[i]]
+        const scaleJitter = 0.85 + random() * 0.35
+        const base = template.baseScale * scaleJitter
+        const baseScale = new THREE.Vector3(base, base, base)
+        const scale = baseScale.clone().multiplyScalar(runtime.scale)
+        const quaternion = new THREE.Quaternion().setFromAxisAngle(UP, random() * Math.PI * 2)
+        const position = sample.point.clone()
+        position.y -= Math.min(scale.y * 0.02, 0.8)
+
+        spots.push({
+          speciesIndex: speciesPlan[i],
+          position,
+          quaternion,
+          baseScale,
+          scale,
+          level: -1,
+          slot: -1,
+          chunk: null
+        })
+        placedPositions.push(sample.point)
+        accepted = true
+      }
+    }
+
+    if (spots.length < count) {
+      console.warn(`植被：目标 ${count} 棵，实际放置 ${spots.length} 棵（候选点位于空白处或坡度过陡）。`)
     }
   }
 
-  if (spots.length < count) {
-    console.warn(`植被：目标 ${count} 棵，实际放置 ${spots.length} 棵（候选点位于空白处或坡度过陡）。`)
-  }
+  if (spots.length === 0) return emptyHandle()
 
-  // Conservative tree extents for the static chunk bounds. 1.2 covers the
-  // maximum per-instance scale jitter.
-  let maxTreeHeight = 0
-  let maxTreeRadius = 0
+  // Chunk bounds use the unscaled tree mesh times the largest instance scale.
+  let rawHeight = 0
+  let rawRadius = 0
   for (const template of templates) {
     const allBox = new THREE.Box3()
     for (const geometryPair of template.geometries) {
@@ -572,22 +653,29 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
       )
       allBox.union(treeBox)
     }
-    maxTreeHeight = Math.max(
-      maxTreeHeight,
-      (allBox.max.y - allBox.min.y) * template.baseScale * 1.2
-    )
-    maxTreeRadius = Math.max(
-      maxTreeRadius,
+    rawHeight = Math.max(rawHeight, allBox.max.y - allBox.min.y)
+    rawRadius = Math.max(
+      rawRadius,
       Math.max(
         Math.abs(allBox.min.x),
         Math.abs(allBox.max.x),
         Math.abs(allBox.min.z),
         Math.abs(allBox.max.z)
-      ) *
-        template.baseScale *
-        1.2
+      )
     )
   }
+
+  let maxAbsScale = 0
+  for (const spot of spots) {
+    maxAbsScale = Math.max(
+      maxAbsScale,
+      Math.abs(spot.scale.x),
+      Math.abs(spot.scale.y),
+      Math.abs(spot.scale.z)
+    )
+  }
+  const maxTreeHeight = rawHeight * Math.max(maxAbsScale, 0.0001)
+  const maxTreeRadius = rawRadius * Math.max(maxAbsScale, 0.0001)
 
   const group = new THREE.Group()
   group.name = 'TreeScatter'
@@ -650,8 +738,8 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     if (!chunk) {
       chunk = {
         spots: [],
-        speciesSpots: TREE_SPECIES.map(() => []),
-        buckets: TREE_SPECIES.map((): Bucket[] | null => null),
+        speciesSpots: speciesCatalog.map(() => []),
+        buckets: speciesCatalog.map((): Bucket[] | null => null),
         sphere: new THREE.Sphere()
       }
       chunkMap.set(key, chunk)
@@ -676,7 +764,7 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     chunkBox.max.y += maxTreeHeight
     chunkBox.getBoundingSphere(chunk.sphere)
 
-    chunk.buckets = TREE_SPECIES.map((_, speciesIndex) => {
+    chunk.buckets = speciesCatalog.map((_, speciesIndex) => {
       const capacity = chunk.speciesSpots[speciesIndex].length
       if (capacity === 0) return null
 
@@ -703,9 +791,9 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
           mesh.boundingSphere = chunk.sphere
           mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
           mesh.receiveShadow = true
-          // Only the two nearest LODs cast shadows; far levels are for fill.
-          mesh.castShadow = runtime.castShadow && levelIndex < SHADOW_LOD_LEVELS
         }
+        bark.castShadow = runtime.castShadow && levelIndex < SHADOW_LOD_LEVELS
+        leaf.castShadow = false
 
         group.add(bark, leaf)
         return {
@@ -878,17 +966,20 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
         for (const bucket of speciesBuckets) {
           const enabled = runtime.castShadow && bucket.level < SHADOW_LOD_LEVELS
           bucket.bark.castShadow = enabled
-          bucket.leaf.castShadow = enabled
+          bucket.leaf.castShadow = false
         }
       }
     }
   }
 
+  const leafTint = new THREE.Color(0xffffff)
+  const barkTint = new THREE.Color(0xffffff)
+
   return {
     group,
     count: spots.length,
     seed,
-    requestedCount: count,
+    requestedCount,
     params: runtime,
     setVisible: (value: boolean) => {
       runtime.visible = value
@@ -897,8 +988,7 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     setScale: (value: number) => {
       runtime.scale = Math.max(0.05, value)
       for (const spot of spots) {
-        const uniformScale = spot.baseScale * runtime.scale
-        spot.scale.set(uniformScale, uniformScale, uniformScale)
+        spot.scale.copy(spot.baseScale).multiplyScalar(runtime.scale)
       }
       rewriteActiveInstances()
     },
@@ -913,6 +1003,14 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     setCastShadow: (value: boolean) => {
       runtime.castShadow = value
       applyCastShadow()
+    },
+    setLeafColor: (value: string) => {
+      leafTint.set(value)
+      for (const template of templates) applyColorTint(template.leafColors, leafTint)
+    },
+    setBarkColor: (value: string) => {
+      barkTint.set(value)
+      for (const template of templates) applyColorTint(template.barkColors, barkTint)
     },
     update: (camera: THREE.Camera, elapsedSeconds: number) => {
       assignLOD(camera)
