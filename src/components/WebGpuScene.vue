@@ -18,6 +18,7 @@ import { SunGlareNode } from '../lib/SunGlareNode'
 import { createBacklightVeil, type BacklightVeilHandle } from '../lib/BacklightVeil'
 import { createCloudMirror, type CloudMirrorHandle } from '../lib/CloudMirror'
 import { VOLUME_CLOUD_LAYER, createVolumeCloudLayer, loadVolumeCloudTextures, type VolumeCloudLayerHandle } from '../lib/VolumeCloudLayer'
+import { loadFoliagePoints } from '../lib/FoliagePoints'
 import { createTreeScatter, type TreeScatterHandle } from '../lib/TreeScatterLayer'
 import { createColorGrade, type ColorGrade } from '../lib/ColorGrade'
 import {
@@ -45,16 +46,27 @@ import {
   type SceneConfig
 } from '../lib/SceneConfig'
 import modelUrls from 'virtual:model-manifest'
-import { createTextureNode } from '../lib/DamTextureNode'
+import { createTextureNode, preloadDamTextures, setDamKtx2Loader } from '../lib/DamTextureNode'
+import {
+  HIRES_SWAP_DISTANCE,
+  keepProxyOnly,
+  mapPool,
+  proxyUrlForModel,
+  sortModelUrlsByPriority,
+  upgradeMaterialMaps
+} from '../lib/ProgressiveModelLoad'
+import { createOrthoDrapeLayer, type OrthoDrapeLayer } from '../lib/ortho'
+
+const TREE_POINTS_URL = '/data/tree-points.json'
 
 const DEFAULT_TREE_OPTIONS = {
-  count: 3000,
-  seed: 20261112,
   scale: 1,
   windStrength: 0.5,
   windFrequency: 0.5,
   castShadow: true,
-  visible: true
+  visible: true,
+  leafColor: '#ffffff',
+  barkColor: '#ffffff'
 }
 
 const containerRef = ref<HTMLDivElement | null>(null)
@@ -139,6 +151,8 @@ let scene: THREE.Scene | null = null
 let camera: THREE.PerspectiveCamera | null = null
 let controls: OrbitControls | null = null
 let modelGroup: THREE.Group | null = null
+/** 正射金字塔贴地（铺在 WXYX 网格上）。 */
+let orthoDrape: OrthoDrapeLayer | null = null
 let ground: THREE.Mesh | null = null
 let atmosphereContext: AtmosphereContext | null = null
 let atmosphereLight: AtmosphereLight | null = null
@@ -177,7 +191,15 @@ let waterNormalMap0: THREE.Texture | null = null
 let waterNormalMap1: THREE.Texture | null = null
 let reservoirWater: ReservoirWaterHandle | null = null
 let treeScatter: TreeScatterHandle | null = null
-let treeZoneRoot: THREE.Object3D | null = null
+/** Low-res preview mesh + deferred hi-res donor (maps only; mesh stays). */
+type ProgressiveSlot = {
+  url: string
+  object: THREE.Object3D
+  needsUpgrade: boolean
+  hiRes: THREE.Group | null
+  upgrading: boolean
+}
+let progressiveSlots: ProgressiveSlot[] = []
 /** Placement + live knobs for the instanced tree field (GUI + rebuild). */
 const treeOptions = { ...DEFAULT_TREE_OPTIONS }
 let volumeCloud: VolumeCloudLayerHandle | null = null
@@ -328,8 +350,23 @@ function updateStats(now: number) {
   statsLastPublish = now
 }
 
+function applyPolygonOffset(
+  material: THREE.Material | THREE.Material[],
+  factor: number,
+  units: number
+) {
+  const list = Array.isArray(material) ? material : [material]
+  for (const item of list) {
+    item.polygonOffset = true
+    item.polygonOffsetFactor = factor
+    item.polygonOffsetUnits = units
+  }
+}
+
 function setModelShadowFlags(root: THREE.Object3D, url: string) {
   const isBackgroundTerrain = /SM_MS_WXYX/i.test(url)
+  const isRoad = /SM_DaoLu/i.test(url)
+  const isSiteOverlay = /SM_MS_DaBa|SM_MS_BT|SM_MS_FC/i.test(url)
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh
     if ((mesh as any).isMesh) {
@@ -337,6 +374,11 @@ function setModelShadowFlags(root: THREE.Object3D, url: string) {
       // over the whole valley. Keep it receiving, but not casting.
       mesh.castShadow = !isBackgroundTerrain
       mesh.receiveShadow = true
+      // Roads and dam parts sit on the terrain; the background tile overlaps
+      // the detailed tiles. Offset them so they stop fighting for one depth
+      // sample once the camera is far enough that a step is metres thick.
+      if (isBackgroundTerrain) applyPolygonOffset(mesh.material, 2, 2)
+      else if (isRoad || isSiteOverlay) applyPolygonOffset(mesh.material, -2, -2)
     }
   })
 }
@@ -363,7 +405,7 @@ function codeMaterialRules(): MaterialInterventionRule[] {
       })
     },
     {
-      id:"dam-texture-make",
+      id:"road-texture-make",
       match:{
         when:(ctx)=>['Standard_19','Standard_22','Standard_23','Standard_24',"19_Default_7403","qweqed_21","qwwe20","wq19","Navisworks material3"].includes( ctx.materialName)||false       
       },
@@ -383,7 +425,7 @@ function codeMaterialRules(): MaterialInterventionRule[] {
           const {colorNode}=createTextureNode('./textures/dam/Snipaste_2024-05-27_14-05-30.PNG',new THREE.Vector2(0.01,0.01))
           return  colorNode.mul(materialColor)
         })(),        
-        normalNode:createTextureNode('./textures/dam/Snipaste_2024-06-27_17-07-21.PNG',new THREE.Vector2(0.01,0.01)).colorNode,
+        normalNode:createTextureNode('./textures/dam/Snipaste_2024-06-27_17-07-21.PNG',new THREE.Vector2(0.01,0.01),{ colorSpace:'linear' }).colorNode,
       })
     },
     {
@@ -846,6 +888,15 @@ async function importMaterialPatchPackage() {
   }
 }
 
+function updateCameraClip() {
+  if (!camera || !controls) return
+  const distance = Math.max(camera.position.distanceTo(controls.target), 1)
+  camera.near = Math.max(distance / 1000, 0.1)
+  camera.far = Math.max(distance * 20, 100000)
+  camera.updateProjectionMatrix()
+  controls.maxDistance = camera.far * 0.8
+}
+
 function applyCameraView(
   view: { position: THREE.Vector3; target: THREE.Vector3 },
   options?: { fitClip?: boolean }
@@ -853,13 +904,7 @@ function applyCameraView(
   if (!camera || !controls) return
   camera.position.copy(view.position)
   controls.target.copy(view.target)
-  if (options?.fitClip !== false) {
-    const distance = camera.position.distanceTo(controls.target)
-    camera.near = Math.max(distance / 1000, 0.1)
-    camera.far = Math.max(distance * 20, 100000)
-    camera.updateProjectionMatrix()
-    controls.maxDistance = camera.far * 0.8
-  }
+  if (options?.fitClip !== false) updateCameraClip()
   controls.update()
 }
 
@@ -987,16 +1032,29 @@ async function flyThroughCloudsToPreset(): Promise<void> {
   loadingStage.value = '穿过云层…'
   introFlying.value = true
   try {
-    await animateCameraToView(PRESET_VIEW, duration, 'pierce')
+    await Promise.race([
+      animateCameraToView(PRESET_VIEW, duration, 'pierce'),
+      new Promise<void>((resolve) => setTimeout(resolve, (duration + 1.5) * 1000))
+    ])
   } finally {
+    // Always land on the configured preset, even if the flight ticker stalled.
+    applyCameraView(PRESET_VIEW, { fitClip: true })
+    applyFogForView()
+    if (controls) controls.enabled = true
+    cameraFlight = null
     introFlying.value = false
   }
 }
 
-/** Soft-fade newly added models so they appear gradually instead of popping in. */
-function fadeInObject(root: THREE.Object3D, durationSeconds = 0.65): Promise<void> {
-  type Entry = { material: THREE.Material; opacity: number; transparent: boolean }
-  const entries: Entry[] = []
+type OpacityEntry = {
+  material: THREE.Material
+  opacity: number
+  transparent: boolean
+  depthWrite: boolean
+}
+
+function collectOpacityEntries(root: THREE.Object3D): OpacityEntry[] {
+  const entries: OpacityEntry[] = []
   root.traverse((object) => {
     const mesh = object as THREE.Mesh
     if (!(mesh as THREE.Mesh & { isMesh?: boolean }).isMesh) return
@@ -1006,14 +1064,23 @@ function fadeInObject(root: THREE.Object3D, durationSeconds = 0.65): Promise<voi
       entries.push({
         material,
         opacity: material.opacity,
-        transparent: material.transparent
+        transparent: material.transparent,
+        depthWrite: material.depthWrite
       })
-      material.transparent = true
-      material.opacity = 0
-      material.needsUpdate = true
     }
   })
+  return entries
+}
+
+/** Soft-fade newly added models so they appear gradually instead of popping in. */
+function fadeInObject(root: THREE.Object3D, durationSeconds = 0.65): Promise<void> {
+  const entries = collectOpacityEntries(root)
   if (entries.length === 0) return Promise.resolve()
+  for (const entry of entries) {
+    entry.material.transparent = true
+    entry.material.opacity = 0
+    entry.material.needsUpdate = true
+  }
 
   return new Promise((resolve) => {
     const start = performance.now()
@@ -1040,6 +1107,42 @@ function fadeInObject(root: THREE.Object3D, durationSeconds = 0.65): Promise<voi
   })
 }
 
+/** When the camera is close enough and hi-res is ready, swap maps on the live meshes. */
+function promoteHiResIfNeeded() {
+  if (!camera || !controls || progressiveSlots.length === 0) return
+  // Wait out the pierce flight — switch on the close framing, not mid-dive.
+  if (introFlying.value) return
+  const distance = camera.position.distanceTo(controls.target)
+  if (distance > HIRES_SWAP_DISTANCE) return
+
+  for (const slot of progressiveSlots) {
+    if (!slot.needsUpgrade || slot.upgrading || !slot.hiRes) continue
+    const donor = slot.hiRes
+    slot.hiRes = null
+    slot.upgrading = true
+    slot.needsUpgrade = false
+    try {
+      const replaced = upgradeMaterialMaps(slot.object, donor)
+      if (replaced === 0) {
+        console.warn(`高清贴图未匹配到材质: ${slot.url}`)
+      }
+    } catch (err) {
+      console.error(`高清贴图切换失败: ${slot.url}`, err)
+      disposeObjectResources(donor)
+    } finally {
+      slot.upgrading = false
+    }
+  }
+
+  if (
+    !disposed &&
+    progressiveSlots.length > 0 &&
+    progressiveSlots.every((item) => !item.needsUpgrade && !item.upgrading)
+  ) {
+    progressText.value = '高清贴图已替换完成（网格未重建）。'
+  }
+}
+
 function fitCameraToGroup(group: THREE.Group) {
   if (!camera || !controls) return
   const box = new THREE.Box3().setFromObject(group)
@@ -1055,12 +1158,8 @@ function fitCameraToGroup(group: THREE.Group) {
   // 选一个斜上方视角，便于观察整体地形
   const dir = new THREE.Vector3(1, 0.65, 1).normalize()
   camera.position.copy(center).addScaledVector(dir, distance)
-  camera.near = Math.max(distance / 1000, 0.1)
-  camera.far = Math.max(distance * 20, camera.near + maxDim * 10)
-  camera.updateProjectionMatrix()
-
   controls.target.copy(center)
-  controls.maxDistance = camera.far * 0.8
+  updateCameraClip()
   controls.update()
   applyFogForView()
 }
@@ -1216,7 +1315,7 @@ function updateAtmosphereLightShadow() {
   shadow.camera.bottom = -span
   shadow.camera.near = 0.5
   shadow.camera.far = span * 4
-  shadow.normalBias = Math.max(span * 0.0002, 0.5)
+  shadow.normalBias = Math.max(span * 0.0005, 1)
   shadow.camera.updateProjectionMatrix()
 }
 
@@ -1338,16 +1437,23 @@ function disposeTreeScatter() {
   treeScatter = null
 }
 
-function setupTreeScatter() {
-  if (!scene || !treeZoneRoot) return
+async function setupTreeScatter() {
+  if (!scene || disposed) return
   if (treeScatter) disposeTreeScatter()
+
+  let placements
+  try {
+    placements = await loadFoliagePoints(TREE_POINTS_URL, abortController?.signal)
+  } catch (err) {
+    if (disposed || (err instanceof DOMException && err.name === 'AbortError')) return
+    console.error('植被点位加载失败', err)
+    return
+  }
+  if (disposed || !scene) return
 
   try {
     treeScatter = createTreeScatter({
-      target: treeZoneRoot,
-      waterObstacles: reservoirWater?.meshes ?? [],
-      count: Math.max(0, Math.round(treeOptions.count)),
-      seed: Math.round(treeOptions.seed),
+      placements,
       scale: treeOptions.scale,
       windStrength: treeOptions.windStrength,
       windFrequency: treeOptions.windFrequency,
@@ -1355,19 +1461,11 @@ function setupTreeScatter() {
       visible: treeOptions.visible
     })
     scene.add(treeScatter.group)
-    treeOptions.count = treeScatter.requestedCount
-    treeOptions.seed = treeScatter.seed
     Object.assign(treeOptions, treeScatter.params)
   } catch (err) {
     console.error('植被布置失败', err)
     treeScatter = null
   }
-}
-
-function rebuildTreeScatterFromGui() {
-  if (!treeZoneRoot) return
-  setupTreeScatter()
-  progressText.value = `植被已重建：${treeScatter?.count ?? 0} 棵树`
 }
 
 function setupDebugPanel() {
@@ -1640,15 +1738,27 @@ function setupDebugPanel() {
       })
   }
 
-  if (treeScatter || treeZoneRoot) {
+  if (treeScatter) {
     const treeFolder = gui.addFolder('植被')
-    const placed = { count: treeScatter?.count ?? 0 }
+    const placed = { count: treeScatter.count }
     treeFolder.add(placed, 'count').name('实际数量').listen().disable()
     treeFolder
       .add(treeOptions, 'visible')
       .name('显示')
       .onChange((value: boolean) => {
         treeScatter?.setVisible(value)
+      })
+    treeFolder
+      .addColor(treeOptions, 'leafColor')
+      .name('叶色')
+      .onChange((value: string) => {
+        treeScatter?.setLeafColor(value)
+      })
+    treeFolder
+      .addColor(treeOptions, 'barkColor')
+      .name('树干色')
+      .onChange((value: string) => {
+        treeScatter?.setBarkColor(value)
       })
     treeFolder
       .add(treeOptions, 'scale', 0.2, 3, 0.01)
@@ -1674,14 +1784,6 @@ function setupDebugPanel() {
       .onChange((value: boolean) => {
         treeScatter?.setCastShadow(value)
       })
-    treeFolder.add(treeOptions, 'count', 100, 8000, 50).name('目标数量')
-    treeFolder.add(treeOptions, 'seed', 1, 99999999, 1).name('随机种子')
-    treeFolder
-      .add({ rebuild: () => {
-        rebuildTreeScatterFromGui()
-        placed.count = treeScatter?.count ?? 0
-      } }, 'rebuild')
-      .name('按数量/种子重建')
   }
 
   const toolsFolder = gui.addFolder('拾取 / 配置')
@@ -1843,10 +1945,6 @@ function isWaterModelUrl(url: string): boolean {
   return /SM_MS_Shui\.glb(?:$|[?#])/i.test(url)
 }
 
-function isTreeZoneModelUrl(url: string): boolean {
-  return /SM_MS_ZS_A_bc\.glb(?:$|[?#])/i.test(url)
-}
-
 function loadModel(loader: GLTFLoader, url: string, signal: AbortSignal): Promise<THREE.Group> {
   return new Promise((resolve, reject) => {
     const onAbort = () => reject(new DOMException('加载已取消', 'AbortError'))
@@ -1906,12 +2004,13 @@ async function loadAllModels() {
   modelGroup.name = 'LoadedModels'
   scene.add(modelGroup)
 
-  const urls = modelUrls
+  const urls = sortModelUrlsByPriority(modelUrls)
   const failures: string[] = []
   const loader = new GLTFLoader()
   if (dracoLoader) loader.setDRACOLoader(dracoLoader)
   if (ktx2Loader) loader.setKTX2Loader(ktx2Loader)
   loader.setMeshoptDecoder(MeshoptDecoder)
+  const signal = abortController!.signal
 
   if (urls.length === 0) {
     progressText.value = '未在 public/models 下找到可加载的 .glb/.gltf 模型。'
@@ -1925,65 +2024,85 @@ async function loadAllModels() {
     return
   }
 
-  for (let i = 0; i < urls.length; i++) {
-    if (disposed || abortController?.signal.aborted) break
-    const url = urls[i]
-    const fileName = modelNameFromUrl(url)
-    loadingStage.value = `装载地形 ${i + 1}/${urls.length}`
-    progressText.value = `正在加载 ${i + 1}/${urls.length}：${fileName}`
-    loadingProgress.value = 0.08 + (i / urls.length) * 0.72
-    try {
-      const model = await loadModel(loader, url, abortController!.signal)
-      if (disposed || abortController?.signal.aborted) {
-        disposeObjectResources(model)
-        break
-      }
-      tagImportedModel(model, url)
-      if (isWaterModelUrl(url) && waterNormalMap0 && waterNormalMap1 && !reservoirWater) {
-        // The water sets up its own surfaces, including their shadow flags.
-        cloudMirror ??= createCloudMirror()
-        reservoirWater = createReservoirWater({
-          source: model,
-          rippleMaps: [waterNormalMap0, waterNormalMap1],
-          skyCover: cloudMirror.sample,
-          renderOrder: WATER_RENDER_ORDER
-        })
-        snapshotModelMaterials(model, url, modelNameFromUrl(url))
-        bindCloudMirrorToWater()
-      } else {
-        setModelShadowFlags(model, url)
-        interveneImportedModel(model, url)
-      }
-      if (isTreeZoneModelUrl(url)) {
-        treeZoneRoot = model
-      }
-      modelGroup.add(model)
-      // Fade while the next fetch starts, so arrival stays soft without serial delay.
-      void fadeInObject(model)
-      loadingProgress.value = 0.08 + ((i + 1) / urls.length) * 0.72
-    } catch (err) {
-      if (abortController?.signal.aborted || disposed) break
-      console.error(`模型加载失败: ${url}`, err)
-      failures.push(url)
+  progressiveSlots = []
+  let finishedCount = 0
+
+  const integrateModel = (model: THREE.Group, url: string) => {
+    tagImportedModel(model, url)
+    if (isWaterModelUrl(url) && waterNormalMap0 && waterNormalMap1 && !reservoirWater) {
+      cloudMirror ??= createCloudMirror()
+      reservoirWater = createReservoirWater({
+        source: model,
+        rippleMaps: [waterNormalMap0, waterNormalMap1],
+        skyCover: cloudMirror.sample,
+        renderOrder: WATER_RENDER_ORDER
+      })
+      snapshotModelMaterials(model, url, modelNameFromUrl(url))
+      bindCloudMirrorToWater()
+    } else {
+      setModelShadowFlags(model, url)
+      interveneImportedModel(model, url)
     }
+    modelGroup!.add(model)
   }
+
+  // First paint: heavy tiles use low-res textured previews; everything else loads full.
+  loadingStage.value = '快速装载场景…'
+  progressText.value = '正在并行装载模型（低清材质先出）…'
+  await mapPool(urls, 4, async (url) => {
+    if (disposed || signal.aborted) return
+    const preview = proxyUrlForModel(url)
+    // WXYX 大地形只用 6MB proxy 网格，正射金字塔负责贴图；不再拉 85MB 高清。
+    const proxyOnly = keepProxyOnly(url)
+    const fetchUrl = preview ?? url
+    const fileName = modelNameFromUrl(url)
+    try {
+      const model = await loadModel(loader, fetchUrl, signal)
+      if (disposed || signal.aborted) {
+        disposeObjectResources(model)
+        return
+      }
+      integrateModel(model, url)
+      void fadeInObject(model)
+      if (preview && !proxyOnly) {
+        progressiveSlots.push({
+          url,
+          object: model,
+          needsUpgrade: true,
+          hiRes: null,
+          upgrading: false
+        })
+      }
+    } catch (err) {
+      if (signal.aborted || disposed) return
+      console.error(`模型加载失败: ${fetchUrl}`, err)
+      failures.push(url)
+    } finally {
+      finishedCount += 1
+      loadingProgress.value = 0.08 + (finishedCount / urls.length) * 0.72
+      loadingStage.value = `装载地形 ${finishedCount}/${urls.length}`
+      progressText.value = `已装载 ${finishedCount}/${urls.length}：${fileName}${preview ? '（低清）' : ''}`
+    }
+  })
 
   failedModels.value = failures
 
-  if (!disposed && !abortController?.signal.aborted) {
-    // setupGroundForModels()
+  if (!disposed && !signal.aborted) {
+    // 正射 colorNode 当前会把 WXYX 渲成半透明幽灵，先关闭贴地，保证大地形可见。
+    // 模块仍按 crsConfig（X=东，Z=-北）实现，修好着色后再打开。
+    orthoDrape?.dispose()
+    orthoDrape = null
     loadingStage.value = '布置植被…'
     loadingProgress.value = 0.84
-    setupTreeScatter()
+    progressText.value = '正在按点位布置植被…'
+    await setupTreeScatter()
     setupModelPicking()
-    // Re-apply after water / clouds / DX grade exist so late fields stick.
     if (loadedSceneConfig) applySceneConfig(loadedSceneConfig)
     setupDebugPanel()
 
-    // Models first — fade the mist card, then dive so the pierce is visible.
     loadingStage.value = '穿过云层…'
     loadingProgress.value = 0.92
-    progressText.value = '模型已就绪，正在穿过云层进入预设视角…'
+    progressText.value = '低清场景已就绪，正在穿过云层…'
     sceneLoading.value = false
     await new Promise((r) => setTimeout(r, 420))
     if (disposed) return
@@ -1998,10 +2117,33 @@ async function loadAllModels() {
     if (materialConfigFileUrl) notes.push(`材质配置 ${materialConfigFileRules.length} 条`)
     if (loadedSceneConfigUrl) notes.push('场景配置')
     const configNote = notes.length ? `，已应用${notes.join(' / ')}` : ''
+    const upgradeCount = progressiveSlots.length
     if (failures.length > 0) {
       progressText.value = `加载完成：成功 ${urls.length - failures.length}/${urls.length}，失败 ${failures.length} 个，已布置 ${treeCount} 棵树${configNote}。`
+    } else if (upgradeCount > 0) {
+      progressText.value = `场景已就绪（低清材质），靠近后自动切换高清…${configNote}`
     } else {
       progressText.value = `加载完成：共 ${urls.length} 个模型，已布置 ${treeCount} 棵树${configNote}。`
+    }
+
+    // Prefetch hi-res in the background; promoteHiResIfNeeded() swaps when zoomed in.
+    if (progressiveSlots.length > 0) {
+      void mapPool(progressiveSlots, 2, async (slot) => {
+        if (disposed || signal.aborted) return
+        try {
+          const full = await loadModel(loader, slot.url, signal)
+          if (disposed || signal.aborted) {
+            disposeObjectResources(full)
+            return
+          }
+          slot.hiRes = full
+          promoteHiResIfNeeded()
+        } catch (err) {
+          if (signal.aborted || disposed) return
+          console.error(`高清预取失败: ${slot.url}`, err)
+          slot.needsUpgrade = false
+        }
+      })
     }
   } else {
     sceneLoading.value = false
@@ -2019,6 +2161,8 @@ async function initScene() {
   }
 
   try {
+    // Keep default depth24plus — reversedDepth (depth32float) breaks cloud-mirror /
+    // water reflector copies: "depth32float depth24plus" format mismatch.
     renderer = new THREE.WebGPURenderer({ antialias: true })
     await renderer.init() // WebGPU 必须先异步初始化后才能渲染
 
@@ -2029,6 +2173,7 @@ async function initScene() {
 
     ktx2Loader = new KTX2Loader()
     ktx2Loader.setTranscoderPath('/basis/').detectSupport(renderer)
+    setDamKtx2Loader(ktx2Loader)
 
     const { clientWidth, clientHeight } = containerRef.value
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
@@ -2071,24 +2216,31 @@ async function initScene() {
     window.addEventListener('resize', resizeHandler)
 
     const animate = () => {
-      controls?.update()
-      updateAtmosphereLightShadow()
-      if (renderer && scene && camera) {
-        const now = performance.now()
-        if (frameLastTime === 0) frameLastTime = now
-        const dt = Math.min((now - frameLastTime) / 1000, 0.1)
-        frameLastTime = now
-        updateCameraFlight(dt)
-        if (reservoirWater) reservoirWater.update(dt)
-        if (volumeCloud) volumeCloud.update(dt, camera.position.y)
-        if (backlightVeil) backlightVeil.update(camera, dt)
-        if (treeScatter) treeScatter.update(camera, now / 1000)
-        if (cloudMirror) cloudMirror.update(renderer, camera, waterHeight)
-        if (renderPipeline) renderPipeline.render()
-        else renderer.render(scene, camera)
-        updateStats(now)
-      }
       animationId = requestAnimationFrame(animate)
+      try {
+        controls?.update()
+        updateAtmosphereLightShadow()
+        if (renderer && scene && camera) {
+          const now = performance.now()
+          if (frameLastTime === 0) frameLastTime = now
+          const dt = Math.min((now - frameLastTime) / 1000, 0.1)
+          frameLastTime = now
+          // Keep flight ticking even if a later render pass throws.
+          updateCameraFlight(dt)
+          promoteHiResIfNeeded()
+          if (reservoirWater) reservoirWater.update(dt)
+          if (volumeCloud) volumeCloud.update(dt, camera.position.y)
+          if (backlightVeil) backlightVeil.update(camera, dt)
+          if (treeScatter) treeScatter.update(camera, now / 1000)
+          if (cloudMirror) cloudMirror.update(renderer, camera, waterHeight)
+          orthoDrape?.update(camera)
+          if (renderPipeline) renderPipeline.render()
+          else renderer.render(scene, camera)
+          updateStats(now)
+        }
+      } catch (err) {
+        console.error('渲染循环异常', err)
+      }
     }
     animate()
 
@@ -2105,6 +2257,10 @@ async function initScene() {
     if (disposed) return
     setupBacklightVeil()
     if (loadedSceneConfig) applySceneConfig(loadedSceneConfig)
+    loadingStage.value = '预热大坝贴图…'
+    progressText.value = '正在预加载大坝 KTX2 贴图…'
+    await preloadDamTextures()
+    if (disposed) return
     loadingStage.value = '装载模型…'
     progressText.value = '正在加载模型…'
     await loadAllModels()
@@ -2158,7 +2314,10 @@ onBeforeUnmount(() => {
   }
   frameLastTime = 0
   disposeTreeScatter()
-  treeZoneRoot = null
+  for (const slot of progressiveSlots) {
+    if (slot.hiRes) disposeObjectResources(slot.hiRes)
+  }
+  progressiveSlots = []
   materialIntervention = null
   dxTerrainGrade = null
   materialConfigFileRules = []
@@ -2177,6 +2336,10 @@ onBeforeUnmount(() => {
   scenePass = null
   renderPipeline = null
   colorGrade = null
+  if (orthoDrape) {
+    orthoDrape.dispose()
+    orthoDrape = null
+  }
   if (modelGroup) {
     disposeObjectResources(modelGroup)
     scene?.remove(modelGroup)
@@ -2212,6 +2375,7 @@ onBeforeUnmount(() => {
   }
 
   dracoLoader?.dispose()
+  setDamKtx2Loader(null)
   ktx2Loader?.dispose()
 
   if (renderer) {

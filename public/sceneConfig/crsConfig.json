@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "kind": "crs-config",
+  "description": "All current GLB models share this EPSG:4543 origin. Tile / DEM / ortho must convert into this local frame.",
+  "crs": {
+    "epsg": 4543,
+    "name": "CGCS2000 / 3-degree Gauss-Kruger CM 102E",
+    "proj4": "+proj=tmerc +lat_0=0 +lon_0=102 +k=1 +x_0=500000 +y_0=0 +ellps=GRS80 +units=m +no_defs"
+  },
+  "origin4543": {
+    "x": 550600.36875,
+    "y": 3114511.844140625,
+    "note": "Model local (0,0,0) XY corresponds to this 4543 easting/northing. Local Y stays absolute elevation (m)."
+  },
+  "aoi4543": {
+    "left": 549170.71875,
+    "top": 3116446.744140625,
+    "right": 552030.01875,
+    "bottom": 3112576.944140625,
+    "width": 2859.3,
+    "height": 3869.8
+  },
+  "localFrom4543": {
+    "axis": "Y-up, X=East, Z=-North",
+    "formula": {
+      "x": "X4543 - origin.x",
+      "y": "elevation_m (unchanged absolute height)",
+      "z": "-(Y4543 - origin.y)"
+    }
+  },
+  "sourceImagery": {
+    "L17": {
+      "path": "E:/2026/米市水库/米市大地图/Rectangle-23161_大图：拼接/L17.tif",
+      "nativeEpsg": 3857,
+      "pixelSizeM": 1.19432856695588,
+      "note": "Must gdalwarp to EPSG:4543 before tiling; do not mix 3857 metres with 4543 models."
+    },
+    "DEM": {
+      "path": "E:/2026/米市水库/米市大地图/DEM.tif",
+      "nativeEpsg": 4326,
+      "pixelSizeDeg": 0.000277777777778,
+      "note": "Geographic lon/lat world file; warp to EPSG:4543 (~30 m) before use."
+    }
+  },
+  "warpHints": {
+    "L17_to_4543": "gdalwarp -s_srs EPSG:3857 -t_srs EPSG:4543 -tr 1.19432856695588 1.19432856695588 -te 549170.71875 3112576.944140625 552030.01875 3116446.744140625 -r bilinear L17.tif L17_4543.tif",
+    "DEM_to_4543": "gdalwarp -s_srs EPSG:4326 -t_srs EPSG:4543 -tr 30 30 -te 549170.71875 3112576.944140625 552030.01875 3116446.744140625 -r bilinear DEM.tif DEM_4543.tif",
+    "teOrder": "GDAL -te xmin ymin xmax ymax = left bottom right top"
+  }
+}

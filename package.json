@@ -7,6 +7,9 @@
     "dev": "vite",
     "build": "vue-tsc -b && vite build",
     "preview": "vite preview",
+    "build:proxies": "node scripts/build-model-proxies.mjs",
+    "build:terrain-tiles": "node tools/terrain-3dtiles/cli.mjs",
+    "ortho-pyramid": "node tools/ortho-pyramid/cli.mjs",
     "postinstall": "node scripts/patch-takram-r187.mjs"
   },
   "dependencies": {
@@ -19,10 +22,14 @@
     "vue": "^3.5.0"
   },
   "devDependencies": {
+    "@gltf-transform/core": "^4.5.1",
+    "@gltf-transform/extensions": "^4.5.1",
+    "@gltf-transform/functions": "^4.5.1",
     "@types/node": "^22.0.0",
     "@types/three": "latest",
     "@vitejs/plugin-vue": "^5.2.0",
     "@webgpu/types": "^0.1.0",
+    "meshoptimizer": "^1.3.0",
     "typescript": "~5.7.0",
     "vite": "^6.0.0",
     "vue-tsc": "^2.2.0"

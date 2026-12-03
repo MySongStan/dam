@@ -8,10 +8,37 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { defineConfig, type Plugin } from 'vite'
+import { fileURLToPath } from 'node:url'
+import { defineConfig, type Connect, type Plugin } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
 const MODEL_EXTENSIONS = new Set(['.glb', '.gltf'])
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+/**
+ * 大地形 3D Tiles 产出目录（不进 git，约 341 个 .glb）。
+ * 绝对路径：E:\2026\米市水库\米市大地图\terrain_3dtiles
+ * 相对 demo 根：../米市大地图/terrain_3dtiles
+ * 开发/preview 通过中间件挂到 /tiles/terrain → 该目录。
+ */
+const TERRAIN_TILES_DIR = path.resolve(__dirname, '../米市大地图/terrain_3dtiles')
+const TERRAIN_TILES_MOUNT = '/tiles/terrain'
+
+/** 正射金字塔（工程 CRS）；场景 /ortho/pyramid → 该目录。 */
+const ORTHO_PYRAMID_DIR = path.resolve(__dirname, '../米市大地图/ortho_pyramid')
+const ORTHO_PYRAMID_MOUNT = '/ortho/pyramid'
+
+const TILE_MIME: Record<string, string> = {
+  '.json': 'application/json; charset=utf-8',
+  '.glb': 'model/gltf-binary',
+  '.gltf': 'model/gltf+json',
+  '.bin': 'application/octet-stream',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.ktx2': 'image/ktx2'
+}
 
 function toPublicUrl(filePath: string, publicDir: string): string {
   const relative = path.relative(publicDir, filePath).split(path.sep).join('/')
@@ -23,14 +50,75 @@ function collectModelUrls(dir: string, publicDir: string): string[] {
   const entries = fs.readdirSync(dir, { withFileTypes: true })
   const urls: string[] = []
   for (const entry of entries) {
+    // Skip private / proxy folders so they are loaded explicitly, not twice.
+    if (entry.name.startsWith('_')) continue
     const fullPath = path.join(dir, entry.name)
     if (entry.isDirectory()) {
       urls.push(...collectModelUrls(fullPath, publicDir))
-    } else if (entry.isFile() && MODEL_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+    } else if (
+      entry.isFile() &&
+      MODEL_EXTENSIONS.has(path.extname(entry.name).toLowerCase()) &&
+      !entry.name.toLowerCase().includes('.proxy.')
+    ) {
       urls.push(toPublicUrl(fullPath, publicDir))
     }
   }
   return urls.sort((a, b) => a.localeCompare(b, 'zh-CN'))
+}
+
+/** Serve an external directory at a URL mount without copying into public/. */
+function externalStaticPlugin(name: string, mount: string, rootDir: string): Plugin {
+  const attach = (middlewares: Connect.Server) => {
+    if (!fs.existsSync(rootDir)) {
+      console.warn(`[${name}] missing directory: ${rootDir}`)
+      return
+    }
+    console.info(`[${name}] ${mount} → ${rootDir}`)
+
+    const handler: Connect.NextHandleFunction = (req, res, next) => {
+      const raw = (req.url ?? '').split('?')[0] ?? ''
+      let rel = decodeURIComponent(raw)
+      if (!rel || rel === '/') {
+        res.statusCode = 404
+        res.end('Not Found')
+        return
+      }
+      if (rel.includes('\0') || rel.includes('..')) {
+        res.statusCode = 400
+        res.end('Bad Request')
+        return
+      }
+      const filePath = path.resolve(rootDir, `.${rel}`)
+      if (filePath !== rootDir && !filePath.startsWith(rootDir + path.sep)) {
+        res.statusCode = 403
+        res.end('Forbidden')
+        return
+      }
+      fs.stat(filePath, (err, stat) => {
+        if (err || !stat.isFile()) {
+          next()
+          return
+        }
+        const ext = path.extname(filePath).toLowerCase()
+        res.setHeader('Content-Type', TILE_MIME[ext] ?? 'application/octet-stream')
+        res.setHeader('Cache-Control', 'public, max-age=0')
+        res.setHeader('Content-Length', String(stat.size))
+        fs.createReadStream(filePath).pipe(res)
+      })
+    }
+
+    middlewares.use(mount, handler)
+  }
+
+  return {
+    name,
+    configureServer(server) {
+      attach(server.middlewares)
+    },
+    configurePreviewServer(server) {
+      attach(server.middlewares)
+    }
+  }
 }
 
 function modelManifestPlugin(): Plugin {
@@ -79,11 +167,32 @@ function modelManifestPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [vue(), modelManifestPlugin()],
+  plugins: [
+    vue(),
+    modelManifestPlugin(),
+    externalStaticPlugin('terrain-tiles-static', TERRAIN_TILES_MOUNT, TERRAIN_TILES_DIR),
+    externalStaticPlugin('ortho-pyramid-static', ORTHO_PYRAMID_MOUNT, ORTHO_PYRAMID_DIR)
+  ],
   resolve: {
     dedupe: ['three']
   },
-  server:{
-    port:5175
+  server: {
+    port: 5175,
+    // Allow Vite internals to read the out-of-repo dirs if needed.
+    fs: {
+      allow: [path.resolve(__dirname), TERRAIN_TILES_DIR, ORTHO_PYRAMID_DIR]
+    },
+    watch: {
+      // Binary assets sometimes lock on Windows and crash chokidar with EBUSY.
+      ignored: [
+        '**/public/models/**',
+        '**/public/textures/**',
+        '**/_backup_pre_ktx/**',
+        '**/_texture_work/**',
+        // External tilesets are huge; never watch them.
+        TERRAIN_TILES_DIR.replace(/\\/g, '/'),
+        ORTHO_PYRAMID_DIR.replace(/\\/g, '/')
+      ]
+    }
   }
 })

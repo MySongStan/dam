@@ -1,0 +1,51 @@
+{
+  "$schema": "./config.schema.json",
+  "crs": "EPSG:4543",
+  "origin": {
+    "x": 550600.36875,
+    "y": 3114511.844140625,
+    "z": 0
+  },
+  "bounds": {
+    "_comment": "全幅 L17→4543 近似；warp 后以 ortho_4543 / warp_meta.json 为准覆盖",
+    "west": 537729.145526618,
+    "east": 564525.190025472,
+    "south": 3103254.92461929,
+    "north": 3122428.27614853
+  },
+  "padMeters": 0,
+  "axis": {
+    "east": "+X",
+    "up": "+Y",
+    "north": "+Z"
+  },
+  "warp": {
+    "orthoSourceCrs": "EPSG:3857",
+    "demSourceCrs": "EPSG:4326",
+    "orthoResolution": 1.19432856695588,
+    "demResolution": 30,
+    "resample": "bilinear",
+    "boundsMode": "source",
+    "cropToBounds": false
+  },
+  "tiles": {
+    "_comment_maxDepth": "leafEdge≈1.194*1024≈1223m；全幅长边~26.8km → ceil(log2(26800/1223))≈5",
+    "maxDepth": 5,
+    "gridSize": 33,
+    "skirtDepth": 20,
+    "textureSize": 1024,
+    "textureFormat": "jpeg",
+    "jpegQuality": 85,
+    "rootGeometricError": 20000,
+    "errorFactor": 0.5,
+    "refine": "REPLACE"
+  },
+  "inputs": {
+    "ortho": "",
+    "dem": ""
+  },
+  "output": {
+    "workDir": "../米市大地图/terrain_build",
+    "tilesetDir": "../米市大地图/terrain_3dtiles"
+  }
+}

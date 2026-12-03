@@ -1,3 +1,10 @@
 .workbuddy
 node_modules
 dist
+terrain_build
+config.json
+tools/terrain-3dtiles/config.json
+terrain_build
+public/tiles
+tools/terrain-3dtiles/config.json
+config.json
