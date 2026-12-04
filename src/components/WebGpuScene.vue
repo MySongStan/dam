@@ -8,6 +8,7 @@ import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js'
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { GUI } from 'three/addons/libs/lil-gui.module.min.js'
+import { MeshletDrawingPipeline } from 'three/addons/pipelines/MeshletDrawingPipeline.js'
 import { getSunDirectionECEF } from '@takram/three-atmosphere'
 import { AtmosphereContext, AtmosphereLight, AtmosphereLightNode, skyBackground, skyEnvironment } from '@takram/three-atmosphere/webgpu'
 import { Ellipsoid, Geodetic, radians } from '@takram/three-geospatial'
@@ -18,8 +19,9 @@ import { SunGlareNode } from '../lib/SunGlareNode'
 import { createBacklightVeil, type BacklightVeilHandle } from '../lib/BacklightVeil'
 import { createCloudMirror, type CloudMirrorHandle } from '../lib/CloudMirror'
 import { VOLUME_CLOUD_LAYER, createVolumeCloudLayer, loadVolumeCloudTextures, type VolumeCloudLayerHandle } from '../lib/VolumeCloudLayer'
-import { loadFoliagePoints } from '../lib/FoliagePoints'
+import { loadFoliagePoints, type FoliagePlacement } from '../lib/FoliagePoints'
 import { createTreeScatter, type TreeScatterHandle } from '../lib/TreeScatterLayer'
+import { createTreeMeshlet, type TreeMeshletHandle } from '../lib/TreeMeshletLayer'
 import { createColorGrade, type ColorGrade } from '../lib/ColorGrade'
 import {
   buildMaterialPatchPackage,
@@ -59,14 +61,23 @@ import { createOrthoDrapeLayer, type OrthoDrapeLayer } from '../lib/ortho'
 
 const TREE_POINTS_URL = '/data/tree-points.json'
 
+/** Compare TreeScatter GPU-cull vs MeshletDrawingPipeline bark hybrid. */
+type TreeRenderMode = 'gpuCull' | 'meshlet'
+const TREE_RENDER_MODE_LABELS: Record<TreeRenderMode, string> = {
+  gpuCull: 'GPU剔除',
+  meshlet: 'Meshlet树干'
+}
+
 const DEFAULT_TREE_OPTIONS = {
   scale: 1,
   windStrength: 0.5,
   windFrequency: 0.5,
   castShadow: true,
   visible: true,
+  // Near-white multiply so baked tint stays bright.
   leafColor: '#ffffff',
-  barkColor: '#ffffff'
+  barkColor: '#ffffff',
+  renderMode: 'gpuCull' as TreeRenderMode
 }
 
 const containerRef = ref<HTMLDivElement | null>(null)
@@ -94,6 +105,8 @@ const statsDrawCalls = ref('0')
 const statsGeometries = ref('0')
 const statsTextures = ref('0')
 const statsVram = ref('0.00 MB')
+/** e.g. "6120 / 8138（间距 4.5m）" — drawn / source points */
+const statsTrees = ref('0')
 
 const ATMOSPHERE_LONGITUDE = 102.2
 const ATMOSPHERE_LATITUDE = 28.5
@@ -190,7 +203,12 @@ let statsLastPublish = 0
 let waterNormalMap0: THREE.Texture | null = null
 let waterNormalMap1: THREE.Texture | null = null
 let reservoirWater: ReservoirWaterHandle | null = null
-let treeScatter: TreeScatterHandle | null = null
+let treeScatter: TreeScatterHandle | TreeMeshletHandle | null = null
+let meshletPipeline: MeshletDrawingPipeline | null = null
+let standardPipeline: THREE.StandardDrawingPipeline | null = null
+let cachedTreePlacements: FoliagePlacement[] | null = null
+let treeModeSwitching = false
+let treePathLabel = TREE_RENDER_MODE_LABELS.gpuCull
 /** Low-res preview mesh + deferred hi-res donor (maps only; mesh stays). */
 type ProgressiveSlot = {
   url: string
@@ -329,8 +347,9 @@ function updateStats(now: number) {
   statsFps.value = fps.toFixed(0)
   statsFrameMs.value = avgMs.toFixed(1)
 
+  // three r187: render.calls is lifetime cumulative; per-frame draws are drawCalls.
   const info = renderer.info as unknown as {
-    render?: { triangles?: number; calls?: number }
+    render?: { triangles?: number; calls?: number; drawCalls?: number; frameCalls?: number }
     memory?: {
       geometries?: number
       textures?: number
@@ -339,7 +358,7 @@ function updateStats(now: number) {
     }
   }
   statsTriangles.value = String(info.render?.triangles ?? 0)
-  statsDrawCalls.value = String(info.render?.calls ?? 0)
+  statsDrawCalls.value = String(info.render?.drawCalls ?? info.render?.frameCalls ?? 0)
   statsGeometries.value = String(info.memory?.geometries ?? 0)
   statsTextures.value = String(info.memory?.textures ?? 0)
   const vramBytes = (info.memory?.texturesSize ?? 0) + (info.memory?.attributesSize ?? 0)
@@ -1435,38 +1454,191 @@ function disposeTreeScatter() {
   scene?.remove(treeScatter.group)
   treeScatter.dispose()
   treeScatter = null
+  statsTrees.value = '0'
+}
+
+function ensureMeshletPipeline() {
+  if (!renderer || meshletPipeline) return meshletPipeline
+  meshletPipeline = new MeshletDrawingPipeline({
+    lodThreshold: 1.25,
+    occlusionCulling: true,
+    depthPrepass: true,
+    minScreenRadius: 1,
+    coarseScreenRadius: 8
+  })
+  // Only tree bark is meshlet-eligible — terrain/leaves must stay on the
+  // standard path or first frames lazily cluster the whole scene.
+  const pipeline = meshletPipeline as MeshletDrawingPipeline & {
+    _isSupportedMaterial: (material: THREE.Material) => boolean
+  }
+  const baseSupported = pipeline._isSupportedMaterial.bind(pipeline)
+  pipeline._isSupportedMaterial = (material) => {
+    if (!material || material.name !== 'meshlet-bark') return false
+    return baseSupported(material)
+  }
+  return meshletPipeline
+}
+
+function applyDrawingPipelineForTreeMode(mode: TreeRenderMode) {
+  if (!renderer) return
+  if (mode === 'meshlet') {
+    const pipeline = ensureMeshletPipeline()
+    if (pipeline) renderer.drawingPipeline = pipeline
+  } else if (standardPipeline) {
+    renderer.drawingPipeline = standardPipeline
+  }
+  if (camera) {
+    // No log-depth (required for meshlets); keep near pushed out for precision.
+    camera.near = 10
+    camera.updateProjectionMatrix()
+  }
+}
+
+function updateTreeStatsLabel() {
+  if (!treeScatter) {
+    statsTrees.value = '0'
+    treePathLabel = TREE_RENDER_MODE_LABELS[treeOptions.renderMode]
+    return
+  }
+  const mode = treeOptions.renderMode
+  treePathLabel = TREE_RENDER_MODE_LABELS[mode]
+  const tag =
+    mode === 'meshlet'
+      ? 'meshlet树干'
+      : treeScatter.gpuCull
+        ? 'GPU剔除'
+        : 'CPU LOD'
+  statsTrees.value = `${treeScatter.count.toLocaleString()} 棵（源点 ${treeScatter.sourceCount.toLocaleString()}，间距 ${treeScatter.minSpacing}m，${tag}）`
 }
 
 async function setupTreeScatter() {
   if (!scene || disposed) return
   if (treeScatter) disposeTreeScatter()
 
-  let placements
-  try {
-    placements = await loadFoliagePoints(TREE_POINTS_URL, abortController?.signal)
-  } catch (err) {
-    if (disposed || (err instanceof DOMException && err.name === 'AbortError')) return
-    console.error('植被点位加载失败', err)
-    return
+  if (!cachedTreePlacements) {
+    try {
+      cachedTreePlacements = await loadFoliagePoints(
+        TREE_POINTS_URL,
+        abortController?.signal
+      )
+    } catch (err) {
+      if (disposed || (err instanceof DOMException && err.name === 'AbortError')) return
+      console.error('植被点位加载失败', err)
+      return
+    }
   }
-  if (disposed || !scene) return
+  if (disposed || !scene || !cachedTreePlacements) return
+
+  const mode = treeOptions.renderMode
+  applyDrawingPipelineForTreeMode(mode)
 
   try {
-    treeScatter = createTreeScatter({
-      placements,
-      scale: treeOptions.scale,
-      windStrength: treeOptions.windStrength,
-      windFrequency: treeOptions.windFrequency,
-      castShadow: treeOptions.castShadow,
-      visible: treeOptions.visible
-    })
-    scene.add(treeScatter.group)
-    Object.assign(treeOptions, treeScatter.params)
+    if (mode === 'meshlet') {
+      treeScatter = createTreeMeshlet({
+        placements: cachedTreePlacements,
+        scale: treeOptions.scale,
+        castShadow: false,
+        visible: treeOptions.visible,
+        leafColor: treeOptions.leafColor,
+        barkColor: treeOptions.barkColor,
+        windStrength: treeOptions.windStrength,
+        windFrequency: treeOptions.windFrequency
+      })
+      treeScatter.setLeafColor(treeOptions.leafColor)
+      treeScatter.setBarkColor(treeOptions.barkColor)
+      scene.add(treeScatter.group)
+      // Hide Object3D only — do not flip runtime.visible into treeOptions.
+      treeScatter.group.visible = false
+      Object.assign(treeOptions, {
+        ...treeScatter.params,
+        renderMode: mode,
+        visible: treeOptions.visible
+      })
+      const pipeline = ensureMeshletPipeline()
+      if (pipeline && camera) {
+        loadingStage.value = '编译 meshlet…'
+        progressText.value = '每种树干几何只 cluster 一次，完成后显示…'
+        await pipeline.prepareAsync(treeScatter.barkGroup, camera)
+      }
+      if (disposed) return
+      treeScatter.group.visible = treeOptions.visible
+      if (camera) treeScatter.update(camera, performance.now() / 1000)
+    } else {
+      treeScatter = createTreeScatter({
+        placements: cachedTreePlacements,
+        scale: treeOptions.scale,
+        windStrength: treeOptions.windStrength,
+        windFrequency: treeOptions.windFrequency,
+        castShadow: treeOptions.castShadow,
+        visible: treeOptions.visible,
+        renderer: renderer ?? undefined,
+        gpuCull: true
+      })
+      treeScatter.setLeafColor(treeOptions.leafColor)
+      treeScatter.setBarkColor(treeOptions.barkColor)
+      scene.add(treeScatter.group)
+      Object.assign(treeOptions, {
+        ...treeScatter.params,
+        renderMode: mode,
+        visible: treeOptions.visible
+      })
+    }
+    updateTreeStatsLabel()
   } catch (err) {
     console.error('植被布置失败', err)
     treeScatter = null
+    statsTrees.value = '0'
   }
 }
+
+async function switchTreeRenderMode(mode: TreeRenderMode) {
+  if (!scene || !renderer || disposed) return
+  if (treeOptions.renderMode === mode && treeScatter) return
+  if (treeModeSwitching) return
+  treeModeSwitching = true
+  treeOptions.renderMode = mode
+  const previousText = progressText.value
+  progressText.value =
+    mode === 'meshlet' ? '切换到 Meshlet 树干…' : '切换到 GPU 剔除…'
+  try {
+    await setupTreeScatter()
+  } finally {
+    progressText.value = previousText
+    treeModeSwitching = false
+  }
+}
+
+// Debug / automation hooks for comparing the two vegetation paths.
+;(window as unknown as {
+  __switchTreeRenderMode?: typeof switchTreeRenderMode
+  __treeMeshletDebug?: () => Record<string, unknown>
+}).__switchTreeRenderMode = switchTreeRenderMode
+;(window as unknown as { __treeMeshletDebug?: () => Record<string, unknown> }).__treeMeshletDebug =
+  () => {
+    const pipeline = meshletPipeline as (MeshletDrawingPipeline & {
+      _ready?: boolean
+      _meshletsEnabled?: boolean
+      _meshletsSupported?: boolean
+      _depth?: number
+      info?: { clusters: number; triangles: number }
+    }) | null
+    return {
+      mode: treeOptions.renderMode,
+      logDepth: renderer?.logarithmicDepthBuffer ?? null,
+      isMeshletPipeline: Boolean(
+        renderer?.drawingPipeline &&
+          (renderer.drawingPipeline as { isMeshletDrawingPipeline?: boolean })
+            .isMeshletDrawingPipeline
+      ),
+      hasRenderObjectFunction: renderer?.getRenderObjectFunction() != null,
+      ready: pipeline?._ready ?? null,
+      meshletsSupported: pipeline?._meshletsSupported ?? null,
+      meshletsEnabled: pipeline?._meshletsEnabled ?? null,
+      depth: pipeline?._depth ?? null,
+      info: pipeline?.info ?? null,
+      treeCount: treeScatter?.count ?? 0
+    }
+  }
 
 function setupDebugPanel() {
   if (debugGui || !containerRef.value || !scene || !renderer || !atmosphereContext) return
@@ -1740,8 +1912,39 @@ function setupDebugPanel() {
 
   if (treeScatter) {
     const treeFolder = gui.addFolder('植被')
-    const placed = { count: treeScatter.count }
-    treeFolder.add(placed, 'count').name('实际数量').listen().disable()
+    const placed = {
+      get drawn() {
+        return treeScatter?.count ?? 0
+      },
+      get source() {
+        return treeScatter?.sourceCount ?? 0
+      },
+      get spacing() {
+        return treeScatter?.minSpacing ?? 0
+      },
+      get path() {
+        return treePathLabel
+      }
+    }
+    treeFolder.add(placed, 'drawn').name('实际绘制').listen().disable()
+    treeFolder.add(placed, 'source').name('源点总数').listen().disable()
+    treeFolder.add(placed, 'spacing').name('目标间距(m)').listen().disable()
+    treeFolder.add(placed, 'path').name('绘制路径').listen().disable()
+    const modeUi = {
+      label: TREE_RENDER_MODE_LABELS[treeOptions.renderMode]
+    }
+    treeFolder
+      .add(modeUi, 'label', Object.values(TREE_RENDER_MODE_LABELS))
+      .name('渲染方案')
+      .onChange((label: string) => {
+        const mode = (
+          Object.entries(TREE_RENDER_MODE_LABELS).find(([, text]) => text === label)?.[0] ??
+          'gpuCull'
+        ) as TreeRenderMode
+        void switchTreeRenderMode(mode).then(() => {
+          modeUi.label = TREE_RENDER_MODE_LABELS[treeOptions.renderMode]
+        })
+      })
     treeFolder
       .add(treeOptions, 'visible')
       .name('显示')
@@ -2161,12 +2364,20 @@ async function initScene() {
   }
 
   try {
-    // Keep default depth24plus — reversedDepth (depth32float) breaks cloud-mirror /
-    // water reflector copies: "depth32float depth24plus" format mismatch.
-    renderer = new THREE.WebGPURenderer({ antialias: true })
+    // MeshletDrawingPipeline disables itself when logarithmicDepthBuffer is on.
+    // Keep log-depth off so GPU-cull / meshlet tree modes share one renderer;
+    // camera.near is raised for far-scene precision without log-depth.
+    renderer = new THREE.WebGPURenderer({
+      antialias: true,
+      logarithmicDepthBuffer: false
+    })
     await renderer.init() // WebGPU 必须先异步初始化后才能渲染
 
     if (disposed) return
+
+    standardPipeline = renderer.drawingPipeline
+    ensureMeshletPipeline()
+    applyDrawingPipelineForTreeMode(treeOptions.renderMode)
 
     dracoLoader = new DRACOLoader()
     dracoLoader.setDecoderPath('/draco/')
@@ -2186,7 +2397,7 @@ async function initScene() {
 
     scene = new THREE.Scene()
 
-    camera = new THREE.PerspectiveCamera(50, clientWidth / clientHeight || 1, 0.1, 100000)
+    camera = new THREE.PerspectiveCamera(50, clientWidth / clientHeight || 1, 10, 100000)
     controls = new OrbitControls(camera, renderer.domElement)
     controls.enableDamping = true
     controls.dampingFactor = 0.08
@@ -2314,6 +2525,9 @@ onBeforeUnmount(() => {
   }
   frameLastTime = 0
   disposeTreeScatter()
+  cachedTreePlacements = null
+  meshletPipeline = null
+  standardPipeline = null
   for (const slot of progressiveSlots) {
     if (slot.hiRes) disposeObjectResources(slot.hiRes)
   }
@@ -2447,6 +2661,7 @@ onBeforeUnmount(() => {
       <div class="stats-row"><span>几何体数量</span><span>{{ statsGeometries }}</span></div>
       <div class="stats-row"><span>贴图数量</span><span>{{ statsTextures }}</span></div>
       <div class="stats-row"><span>显存占用（估算）</span><span>{{ statsVram }}</span></div>
+      <div class="stats-row"><span>植被</span><span>{{ statsTrees }}</span></div>
     </div>
     <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying && pickedModelName" class="pick-panel">
       <div class="pick-title">已拾取</div>

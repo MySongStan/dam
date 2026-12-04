@@ -15,25 +15,18 @@ import {
 import { CENTER, MeshBVH } from 'three-mesh-bvh'
 import { Billboard, Tree } from '@dgreenheck/ez-tree'
 import { thinFoliagePlacements, type FoliagePlacement } from './FoliagePoints'
+import { createTreeGpuCull, type TreeGpuCullHandle } from './TreeGpuCull'
 
 /**
  * Instanced LOD tree field.
  *
- * Trees come from authored points (position, quaternion, scale) when those are
- * supplied. Otherwise they are scattered at random on a terrain surface.
- * Either way the field is drawn as instanced LOD batches with spatial chunking,
- * chunk-level frustum culling, and per-instance dirty updates.
+ * Trees come from authored points (or random surface scatter). Drawing uses
+ * one InstancedMesh pair per (species, LOD) — not per chunk — to keep draw
+ * calls tiny (~species × LOD × 2). Spatial chunks only drive CPU frustum
+ * culling: off-screen chunks drop their instances from every bucket.
  *
- * Surface sampling uses three-mesh-bvh: candidates are ray-cast straight down
- * into the target model; a miss means the candidate is in empty space and a new
- * one is generated. Every species gets one material pair and three LOD
- * geometries. The forest is partitioned into a small XZ grid of spatial chunks;
- * each (chunk, species, LOD) pair is one InstancedMesh for branches and one for
- * leaves. Chunks carry a static bounding sphere, so the renderer can reject
- * whole chunks with frustum culling.
- *
- * LOD changes are applied per instance: only the moving slot (and one swapped
- * slot in the old bucket) are rewritten. Untouched buckets are not uploaded.
+ * Far LOD is an ez-tree billboard impostor (leaves only, no bark mesh).
+ * LOD changes rewrite only the touched buckets' instance matrices.
  */
 
 interface TreeSpecies {
@@ -43,16 +36,41 @@ interface TreeSpecies {
   weight: number
   /** Multiplier applied to the scene-derived target tree height. */
   heightFactor: number
+  /**
+   * Multiplies the preset leaf albedo after load.
+   * Broadleaf greens are lifted under midday sun; pine stays subtler.
+   */
+  leafLift?: THREE.Color
 }
 
 const TREE_SPECIES: TreeSpecies[] = [
-  { preset: 'Pine Medium', weight: 0.42, heightFactor: 1.15 },
-  { preset: 'Oak Medium', weight: 0.34, heightFactor: 1.0 },
-  { preset: 'Aspen Small', weight: 0.24, heightFactor: 0.82 }
+  {
+    preset: 'Pine Medium',
+    weight: 0.48,
+    heightFactor: 1.15,
+    // Bright vivid green — lift value hard so midday maps don't read muddy.
+    leafLift: new THREE.Color(1.15, 1.45, 1.05)
+  },
+  {
+    preset: 'Oak Medium',
+    weight: 0.32,
+    heightFactor: 1.0,
+    leafLift: new THREE.Color(1.1, 1.4, 1.0)
+  },
+  {
+    preset: 'Pine Small',
+    weight: 0.2,
+    heightFactor: 0.78,
+    leafLift: new THREE.Color(1.12, 1.48, 1.02)
+  }
 ]
 
-/** Authored points closer than this are dropped. 8 m keeps every exported point. */
-const PLACEMENT_MIN_SPACING = 8
+/**
+ * Authored NN spacing is ~9 m. Densify down to this spacing so the canopy
+ * reads as a continuous carpet (fig.1). Thin only rejects accidental overlaps.
+ */
+/** Authored points are ~9 m apart; only drop accidental overlaps. */
+const PLACEMENT_MIN_SPACING = 6.0
 
 interface LodDetail {
   sectionStride?: number
@@ -68,32 +86,23 @@ interface LodLevel {
 }
 
 /**
- * Four LOD levels; distances are camera-to-instance world units.
- * Far levels keep very few leaves. Full meshes exist only up close.
+ * Three LOD levels (camera-to-instance metres).
+ * Mid thins the mesh; far switches to a single-plane impostor (cheaper draws).
  */
 const LOD_LEVELS: LodLevel[] = [
   { distance: 0, detail: {} },
   {
-    distance: 80,
-    detail: { sectionStride: 4, segmentFactor: 0.45, leafStride: 4, leafScale: 2.2 }
-  },
-  {
     distance: 220,
-    detail: {
-      sectionStride: 12,
-      segmentFactor: 0.2,
-      leafStride: 12,
-      leafScale: 4,
-      billboard: Billboard.Single
-    }
+    detail: { sectionStride: 3, segmentFactor: 0.55, leafStride: 3, leafScale: 1.7 }
   },
   {
-    distance: 550,
+    // Impostor: billboard leaves only (no bark InstancedMesh).
+    distance: 900,
     detail: {
-      sectionStride: 32,
-      segmentFactor: 0.12,
-      leafStride: 48,
-      leafScale: 8,
+      sectionStride: 16,
+      segmentFactor: 0.18,
+      leafStride: 14,
+      leafScale: 3.2,
       billboard: Billboard.Single
     }
   }
@@ -137,6 +146,10 @@ export interface TreeScatterOptions {
   castShadow?: boolean
   /** Show / hide the whole field. */
   visible?: boolean
+  /** WebGPU renderer — enables compute cull + indirect draws when set. */
+  renderer?: THREE.WebGPURenderer
+  /** Opt out of GPU cull (CPU chunk/LOD path). Default: on when renderer is set. */
+  gpuCull?: boolean
 }
 
 /** Live knobs exposed to the debug GUI. */
@@ -150,11 +163,16 @@ export interface TreeScatterRuntimeParams {
 
 export interface TreeScatterHandle {
   group: THREE.Group
+  /** Trees kept after spacing thin / scatter (what is drawn). */
   count: number
+  /** Raw authored points before thin, or the scatter budget when random. */
+  sourceCount: number
   /** Placement seed used when this field was built. */
   seed: number
   /** Requested placement budget (actual count may be lower). */
   requestedCount: number
+  /** Horizontal thin spacing used for authored points (metres). */
+  minSpacing: number
   params: TreeScatterRuntimeParams
   setVisible: (value: boolean) => void
   setScale: (value: number) => void
@@ -165,6 +183,8 @@ export interface TreeScatterHandle {
   setLeafColor: (value: string) => void
   /** Multiply each species' bark color. White leaves the original colors. */
   setBarkColor: (value: string) => void
+  /** GPU cull active (compute + indirect). */
+  gpuCull: boolean
   update: (camera: THREE.Camera, elapsedSeconds: number) => void
   dispose: () => void
 }
@@ -212,7 +232,8 @@ interface TreeSpot {
 
 interface Bucket {
   level: number
-  bark: THREE.InstancedMesh
+  /** Null on impostor LOD — leaves-only billboard. */
+  bark: THREE.InstancedMesh | null
   leaf: THREE.InstancedMesh
   count: number
   /** Spot occupying each active slot; used for swap-removal. */
@@ -221,12 +242,10 @@ interface Bucket {
 
 interface Chunk {
   spots: TreeSpot[]
-  /** Spots grouped by species so a level change only touches one species. */
-  speciesSpots: TreeSpot[][]
-  /** [species][level], null when that species is absent from the chunk. */
-  buckets: Array<Bucket[] | null>
   /** Static bound covering every tree in the chunk at every LOD. */
   sphere: THREE.Sphere
+  /** Filled each frame by assignLOD frustum test. */
+  inFrustum: boolean
 }
 
 interface TreeFieldDebug {
@@ -413,7 +432,8 @@ function createInstancedLeafMaterial(
   // (no aCenter / positionLocal interaction).
   material.alphaTestNode = Fn(() => {
     const distance = length(positionWorld.sub(cameraPosition))
-    return mix(float(0.3), float(0.1), smoothstep(150, 400, distance))
+    // Slightly later thin-out than stock ez-tree, aligned with mid LOD (~650 m).
+    return mix(float(0.3), float(0.12), smoothstep(350, 1100, distance))
   })()
 
   material.userData.uniforms = { uTime, uWindStrength, uWindFrequency, uWindScale }
@@ -443,13 +463,21 @@ function buildTemplate(species: TreeSpecies, targetHeight: number): TreeTemplate
   const tree = new Tree()
   tree.loadPreset(species.preset)
 
+  // Light leafy green (user: still too dark before). Avoid yellow Aspen tint.
+  tree.options.leaves.tint = 0x9ee87a
+  tree.generate()
+
   // Replace the stock leaf material (which contains the instancing-unsafe
   // aCenter/distance node) with the instanced-safe version. tree.update() reads
   // tree.leavesMesh.material.userData.uniforms.uTime, so wind keeps working.
+  // Leaf lift is baked into the material before tintTargets snapshots baseColor.
   const originalLeafMaterials = Array.isArray(tree.leavesMesh.material)
     ? tree.leavesMesh.material
     : [tree.leavesMesh.material]
   const instancedLeafMaterial = createInstancedLeafMaterial(tree.leavesMesh.material)
+  if (species.leafLift) {
+    instancedLeafMaterial.color.multiply(species.leafLift)
+  }
   tree.leavesMesh.material = instancedLeafMaterial
   for (const material of originalLeafMaterials) material.dispose()
 
@@ -489,17 +517,21 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     windStrength: initialWindStrength = 0.5,
     windFrequency: initialWindFrequency = 0.5,
     castShadow: initialCastShadow = true,
-    visible: initialVisible = true
+    visible: initialVisible = true,
+    renderer = undefined,
+    gpuCull: gpuCullOption
   } = options
+  const wantGpuCull = Boolean(renderer) && gpuCullOption !== false
 
   const usePlacements = (placements?.length ?? 0) > 0
-  const keptPlacements =
-    usePlacements && placements
-      ? thinFoliagePlacements(placements, PLACEMENT_MIN_SPACING)
-      : null
-  if (keptPlacements && placements && keptPlacements.length < placements.length) {
+  const sourceCount = usePlacements ? (placements?.length ?? 0) : count
+  let keptPlacements: FoliagePlacement[] | null = null
+  if (usePlacements && placements) {
+    // Skip densify while GPU cull is active — 2.5× instances was killing FPS.
+    // Authored points are already ~9 m apart.
+    keptPlacements = thinFoliagePlacements(placements, PLACEMENT_MIN_SPACING)
     console.info(
-      `植被：${placements.length} 个点位，水平间距 ${PLACEMENT_MIN_SPACING} 米，保留 ${keptPlacements.length} 棵（松、橡、白杨）。`
+      `植被：源点 ${placements.length}，抽稀间距 ${PLACEMENT_MIN_SPACING} m，保留 ${keptPlacements.length}（松/橡）。`
     )
   }
   const speciesCatalog = TREE_SPECIES
@@ -522,9 +554,12 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     return {
       group,
       count: 0,
+      sourceCount,
       seed,
       requestedCount,
+      minSpacing: PLACEMENT_MIN_SPACING,
       params: runtime,
+      gpuCull: false,
       setVisible: (value) => {
         runtime.visible = value
         group.visible = value
@@ -710,8 +745,7 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
 
   applyWindToMaterials()
 
-  // Spatial chunks: a small XZ grid, sized so each chunk holds roughly
-  // TARGET_TREES_PER_CHUNK trees. Empty cells are skipped.
+  // Spatial chunks: CPU frustum culling only (no per-chunk meshes).
   const treeBounds = new THREE.Box3().setFromPoints(spots.map((spot) => spot.position))
   const gridSize = Math.max(
     2,
@@ -738,24 +772,18 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     if (!chunk) {
       chunk = {
         spots: [],
-        speciesSpots: speciesCatalog.map(() => []),
-        buckets: speciesCatalog.map((): Bucket[] | null => null),
-        sphere: new THREE.Sphere()
+        sphere: new THREE.Sphere(),
+        inFrustum: true
       }
       chunkMap.set(key, chunk)
       chunks.push(chunk)
     }
 
     chunk.spots.push(spot)
-    chunk.speciesSpots[spot.speciesIndex].push(spot)
     spot.chunk = chunk
   }
 
-  // Create one InstancedMesh pair per (chunk, species, LOD). The static chunk
-  // bounding sphere covers every tree in the chunk, so instance movement
-  // between LOD buckets never invalidates culling bounds.
-  for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex++) {
-    const chunk = chunks[chunkIndex]
+  for (const chunk of chunks) {
     const chunkBox = new THREE.Box3().setFromPoints(chunk.spots.map((spot) => spot.position))
     chunkBox.min.x -= maxTreeRadius
     chunkBox.max.x += maxTreeRadius
@@ -763,57 +791,129 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     chunkBox.max.z += maxTreeRadius
     chunkBox.max.y += maxTreeHeight
     chunkBox.getBoundingSphere(chunk.sphere)
+  }
 
-    chunk.buckets = speciesCatalog.map((_, speciesIndex) => {
-      const capacity = chunk.speciesSpots[speciesIndex].length
-      if (capacity === 0) return null
+  // One InstancedMesh set per (species, LOD) for the whole field → few draws.
+  const speciesCapacity = speciesCatalog.map((_, speciesIndex) =>
+    spots.reduce((n, spot) => n + (spot.speciesIndex === speciesIndex ? 1 : 0), 0)
+  )
 
-      const template = templates[speciesIndex]
-      const levels = LOD_LEVELS.map((_, levelIndex) => {
-        const bark = new THREE.InstancedMesh(
+  const globalBuckets: Bucket[][] = speciesCatalog.map((_, speciesIndex) => {
+    const capacity = Math.max(1, speciesCapacity[speciesIndex])
+    const template = templates[speciesIndex]
+    return LOD_LEVELS.map((lod, levelIndex) => {
+      const impostor = Boolean(lod.detail.billboard)
+      const leaf = new THREE.InstancedMesh(
+        template.geometries[levelIndex].leaves,
+        template.leafMaterial,
+        capacity
+      )
+      leaf.name = `TreeLeaf_S${speciesIndex}_LOD${levelIndex}`
+      leaf.count = 0
+      leaf.visible = false
+      leaf.frustumCulled = false
+      leaf.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+      leaf.receiveShadow = true
+      leaf.castShadow = false
+      group.add(leaf)
+
+      let bark: THREE.InstancedMesh | null = null
+      if (!impostor) {
+        bark = new THREE.InstancedMesh(
           template.geometries[levelIndex].branches,
           template.barkMaterial,
           capacity
         )
-        const leaf = new THREE.InstancedMesh(
-          template.geometries[levelIndex].leaves,
-          template.leafMaterial,
-          capacity
-        )
-
-        bark.name = `TreeBark_${chunkIndex}_${speciesIndex}_LOD${levelIndex}`
-        leaf.name = `TreeLeaf_${chunkIndex}_${speciesIndex}_LOD${levelIndex}`
-
-        for (const mesh of [bark, leaf]) {
-          mesh.count = 0
-          mesh.visible = false
-          mesh.frustumCulled = true
-          mesh.boundingSphere = chunk.sphere
-          mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
-          mesh.receiveShadow = true
-        }
+        bark.name = `TreeBark_S${speciesIndex}_LOD${levelIndex}`
+        bark.count = 0
+        bark.visible = false
+        bark.frustumCulled = false
+        bark.instanceMatrix.setUsage(THREE.DynamicDrawUsage)
+        bark.receiveShadow = true
         bark.castShadow = runtime.castShadow && levelIndex < SHADOW_LOD_LEVELS
-        leaf.castShadow = false
+        group.add(bark)
+      }
 
-        group.add(bark, leaf)
-        return {
-          level: levelIndex,
-          bark,
-          leaf,
-          count: 0,
-          slotToSpot: new Array<TreeSpot | null>(capacity).fill(null)
-        }
-      })
-
-      return levels
+      return {
+        level: levelIndex,
+        bark,
+        leaf,
+        count: 0,
+        slotToSpot: new Array<TreeSpot | null>(capacity).fill(null)
+      }
     })
-  }
+  })
 
   const matrix = new THREE.Matrix4()
+  const frustum = new THREE.Frustum()
+  const projScreen = new THREE.Matrix4()
+
+  let gpuCullHandle: TreeGpuCullHandle | null = null
+  const sourceMatrices = new Float32Array(spots.length * 16)
+
+  function rebuildSourceMatrices() {
+    for (let i = 0; i < spots.length; i++) {
+      const spot = spots[i]
+      matrix.compose(spot.position, spot.quaternion, spot.scale)
+      matrix.toArray(sourceMatrices, i * 16)
+    }
+  }
+
+  if (wantGpuCull) {
+    rebuildSourceMatrices()
+    const positions = new Float32Array(spots.length * 3)
+    const radii = new Float32Array(spots.length)
+    const speciesIds = new Uint32Array(spots.length)
+    const radius = Math.max(maxTreeRadius, maxTreeHeight * 0.35, 1)
+    for (let i = 0; i < spots.length; i++) {
+      const spot = spots[i]
+      positions[i * 3] = spot.position.x
+      positions[i * 3 + 1] = spot.position.y
+      positions[i * 3 + 2] = spot.position.z
+      radii[i] = radius * Math.max(spot.scale.x, spot.scale.y, spot.scale.z)
+      speciesIds[i] = spot.speciesIndex
+    }
+
+    const gpuBuckets = []
+    for (let speciesIndex = 0; speciesIndex < speciesCatalog.length; speciesIndex++) {
+      const capacity = Math.max(1, speciesCapacity[speciesIndex])
+      for (let levelIndex = 0; levelIndex < LOD_LEVELS.length; levelIndex++) {
+        const bucket = globalBuckets[speciesIndex][levelIndex]
+        gpuBuckets.push({
+          species: speciesIndex,
+          lod: levelIndex,
+          capacity,
+          leaf: bucket.leaf,
+          bark: bucket.bark,
+          leafIndexCount: bucket.leaf.geometry.getIndex()?.count ?? 0,
+          barkIndexCount: bucket.bark?.geometry.getIndex()?.count ?? 0
+        })
+      }
+    }
+
+    gpuCullHandle = createTreeGpuCull({
+      positions,
+      radii,
+      matrices: sourceMatrices,
+      species: speciesIds,
+      speciesCount: speciesCatalog.length,
+      lodCount: LOD_LEVELS.length,
+      lodDistances: LOD_LEVELS.map((level) => level.distance),
+      buckets: gpuBuckets
+    })
+
+    if (gpuCullHandle) {
+      console.info(
+        `植被：GPU 剔除 + 间接绘制已启用（${spots.length} 棵，${gpuBuckets.length} 个 bucket）`
+      )
+    } else {
+      console.warn('植被：GPU 剔除初始化失败，回退 CPU LOD')
+    }
+  }
 
   function writeSpot(spot: TreeSpot, bucket: Bucket, slot: number) {
     matrix.compose(spot.position, spot.quaternion, spot.scale)
-    bucket.bark.setMatrixAt(slot, matrix)
+    bucket.bark?.setMatrixAt(slot, matrix)
     bucket.leaf.setMatrixAt(slot, matrix)
   }
 
@@ -846,12 +946,41 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     touched.add(bucket)
   }
 
+  function syncBucket(bucket: Bucket) {
+    const visible = bucket.count > 0
+    if (bucket.bark) {
+      bucket.bark.count = bucket.count
+      bucket.bark.visible = visible
+      bucket.bark.instanceMatrix.needsUpdate = true
+    }
+    bucket.leaf.count = bucket.count
+    bucket.leaf.visible = visible
+    bucket.leaf.instanceMatrix.needsUpdate = true
+  }
+
   function assignLOD(camera: THREE.Camera) {
+    projScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    frustum.setFromProjectionMatrix(projScreen)
+
+    for (const chunk of chunks) {
+      chunk.inFrustum = frustum.intersectsSphere(chunk.sphere)
+    }
+
     const touched = new Set<Bucket>()
 
     for (const spot of spots) {
       const chunk = spot.chunk
       if (!chunk) continue
+
+      // Off-screen chunk: drop instance from any LOD bucket.
+      if (!chunk.inFrustum) {
+        if (spot.level >= 0) {
+          const oldBucket = globalBuckets[spot.speciesIndex]?.[spot.level]
+          if (oldBucket) removeSpot(spot, oldBucket, touched)
+          spot.level = -1
+        }
+        continue
+      }
 
       const distance = camera.position.distanceTo(spot.position)
       let level = spot.level < 0 ? 0 : spot.level
@@ -868,14 +997,11 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
 
       if (level === spot.level) continue
 
-      const speciesBuckets = chunk.buckets[spot.speciesIndex]
-      if (!speciesBuckets) continue
-
-      const newBucket = speciesBuckets[level]
+      const newBucket = globalBuckets[spot.speciesIndex]?.[level]
       if (!newBucket) continue
 
       if (spot.level >= 0) {
-        const oldBucket = speciesBuckets[spot.level]
+        const oldBucket = globalBuckets[spot.speciesIndex]?.[spot.level]
         if (oldBucket) removeSpot(spot, oldBucket, touched)
       }
 
@@ -883,18 +1009,8 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
       spot.level = level
     }
 
-    // Steady-state frames with no LOD crossings do zero matrix uploads.
     if (touched.size === 0) return
-
-    for (const bucket of touched) {
-      const visible = bucket.count > 0
-      bucket.bark.count = bucket.count
-      bucket.leaf.count = bucket.count
-      bucket.bark.visible = visible
-      bucket.leaf.visible = visible
-      bucket.bark.instanceMatrix.needsUpdate = true
-      bucket.leaf.instanceMatrix.needsUpdate = true
-    }
+    for (const bucket of touched) syncBucket(bucket)
   }
 
   // Debug handle from docs/instanced-lod.md step 8. Guarded for non-browser use.
@@ -910,13 +1026,7 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
       chunkCount: chunks.length,
       counts: () =>
         templates.map((_, speciesIndex) =>
-          LOD_LEVELS.map((_, levelIndex) =>
-            chunks.reduce(
-              (total, chunk) =>
-                total + (chunk.buckets[speciesIndex]?.[levelIndex]?.count ?? 0),
-              0
-            )
-          )
+          LOD_LEVELS.map((_, levelIndex) => globalBuckets[speciesIndex]?.[levelIndex]?.count ?? 0)
         ),
       triangles: () =>
         templates.map((template) =>
@@ -946,28 +1056,23 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
   function rewriteActiveInstances() {
     const touched = new Set<Bucket>()
     for (const spot of spots) {
-      if (spot.level < 0 || spot.slot < 0 || !spot.chunk) continue
-      const speciesBuckets = spot.chunk.buckets[spot.speciesIndex]
-      const bucket = speciesBuckets?.[spot.level]
+      if (spot.level < 0 || spot.slot < 0) continue
+      const bucket = globalBuckets[spot.speciesIndex]?.[spot.level]
       if (!bucket) continue
       writeSpot(spot, bucket, spot.slot)
       touched.add(bucket)
     }
-    for (const bucket of touched) {
-      bucket.bark.instanceMatrix.needsUpdate = true
-      bucket.leaf.instanceMatrix.needsUpdate = true
-    }
+    for (const bucket of touched) syncBucket(bucket)
   }
 
   function applyCastShadow() {
-    for (const chunk of chunks) {
-      for (const speciesBuckets of chunk.buckets) {
-        if (!speciesBuckets) continue
-        for (const bucket of speciesBuckets) {
-          const enabled = runtime.castShadow && bucket.level < SHADOW_LOD_LEVELS
-          bucket.bark.castShadow = enabled
-          bucket.leaf.castShadow = false
-        }
+    for (const speciesBuckets of globalBuckets) {
+      for (const bucket of speciesBuckets) {
+        if (!bucket.bark) continue
+        // GPU indirect path: shadows ignore firstInstance and overdraw capacity.
+        bucket.bark.castShadow =
+          !gpuCullHandle && runtime.castShadow && bucket.level < SHADOW_LOD_LEVELS
+        bucket.leaf.castShadow = false
       }
     }
   }
@@ -978,9 +1083,12 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
   return {
     group,
     count: spots.length,
+    sourceCount,
     seed,
     requestedCount,
+    minSpacing: PLACEMENT_MIN_SPACING,
     params: runtime,
+    gpuCull: Boolean(gpuCullHandle),
     setVisible: (value: boolean) => {
       runtime.visible = value
       group.visible = value
@@ -990,7 +1098,12 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
       for (const spot of spots) {
         spot.scale.copy(spot.baseScale).multiplyScalar(runtime.scale)
       }
-      rewriteActiveInstances()
+      if (gpuCullHandle) {
+        rebuildSourceMatrices()
+        gpuCullHandle.writeSourceMatrices(sourceMatrices)
+      } else {
+        rewriteActiveInstances()
+      }
     },
     setWindStrength: (value: number) => {
       runtime.windStrength = Math.max(0, value)
@@ -1013,21 +1126,27 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
       for (const template of templates) applyColorTint(template.barkColors, barkTint)
     },
     update: (camera: THREE.Camera, elapsedSeconds: number) => {
-      assignLOD(camera)
+      if (gpuCullHandle && renderer) {
+        gpuCullHandle.update(renderer, camera)
+      } else {
+        assignLOD(camera)
+      }
       // One call per species drives all of its instanced leaves (shared material).
       for (const template of templates) template.tree.update(elapsedSeconds)
     },
     dispose: () => {
       if (debugHost) debugHost.treeFieldDebug = null
+      gpuCullHandle?.dispose()
+      gpuCullHandle = null
 
-      for (const chunk of chunks) {
-        for (const speciesBuckets of chunk.buckets) {
-          if (!speciesBuckets) continue
-          for (const bucket of speciesBuckets) {
-            group.remove(bucket.bark, bucket.leaf)
+      for (const speciesBuckets of globalBuckets) {
+        for (const bucket of speciesBuckets) {
+          if (bucket.bark) {
+            group.remove(bucket.bark)
             bucket.bark.dispose()
-            bucket.leaf.dispose()
           }
+          group.remove(bucket.leaf)
+          bucket.leaf.dispose()
         }
       }
 

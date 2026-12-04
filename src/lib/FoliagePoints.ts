@@ -167,6 +167,131 @@ export function thinFoliagePlacements(
   return kept
 }
 
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+/**
+ * Fill gaps in an authored forest so crowns sit closer together.
+ * Keeps every original point, then places hex-ring candidates at
+ * `targetSpacing` that stay inside the forest footprint.
+ */
+export function densifyFoliagePlacements(
+  placements: FoliagePlacement[],
+  targetSpacing: number,
+  options: { seed?: number; rings?: number } = {}
+): FoliagePlacement[] {
+  if (!(targetSpacing > 0) || placements.length === 0) return placements.slice()
+
+  const seed = options.seed ?? 20261203
+  const rings = Math.max(1, Math.min(options.rings ?? 1, 3))
+  const random = mulberry32(seed)
+  const minSpacing = targetSpacing * 0.92
+  const minSpacingSq = minSpacing * minSpacing
+  const footprintRadius = targetSpacing * 2.2
+  const footprintRadiusSq = footprintRadius * footprintRadius
+  const cellSize = minSpacing
+  const footprintReach = Math.ceil(footprintRadius / cellSize) + 1
+
+  const occupied = new Map<string, THREE.Vector3[]>()
+  const seeds = new Map<string, THREE.Vector3[]>()
+  const result: FoliagePlacement[] = []
+  const yawAxis = new THREE.Vector3(0, 1, 0)
+
+  const pushCell = (map: Map<string, THREE.Vector3[]>, x: number, z: number, point: THREE.Vector3) => {
+    const key = `${Math.floor(x / cellSize)}:${Math.floor(z / cellSize)}`
+    let bucket = map.get(key)
+    if (!bucket) {
+      bucket = []
+      map.set(key, bucket)
+    }
+    bucket.push(point)
+  }
+
+  const tooClose = (x: number, z: number) => {
+    const cellX = Math.floor(x / cellSize)
+    const cellZ = Math.floor(z / cellSize)
+    for (let ix = cellX - 1; ix <= cellX + 1; ix++) {
+      for (let iz = cellZ - 1; iz <= cellZ + 1; iz++) {
+        const bucket = occupied.get(`${ix}:${iz}`)
+        if (!bucket) continue
+        for (const other of bucket) {
+          const dx = other.x - x
+          const dz = other.z - z
+          if (dx * dx + dz * dz < minSpacingSq) return true
+        }
+      }
+    }
+    return false
+  }
+
+  const insideFootprint = (x: number, z: number) => {
+    const cellX = Math.floor(x / cellSize)
+    const cellZ = Math.floor(z / cellSize)
+    for (let ix = cellX - footprintReach; ix <= cellX + footprintReach; ix++) {
+      for (let iz = cellZ - footprintReach; iz <= cellZ + footprintReach; iz++) {
+        const bucket = seeds.get(`${ix}:${iz}`)
+        if (!bucket) continue
+        for (const other of bucket) {
+          const dx = other.x - x
+          const dz = other.z - z
+          if (dx * dx + dz * dz <= footprintRadiusSq) return true
+        }
+      }
+    }
+    return false
+  }
+
+  for (const placement of placements) {
+    const copy: FoliagePlacement = {
+      position: placement.position.clone(),
+      quaternion: placement.quaternion.clone(),
+      scale: placement.scale.clone()
+    }
+    result.push(copy)
+    pushCell(occupied, copy.position.x, copy.position.z, copy.position)
+    pushCell(seeds, copy.position.x, copy.position.z, copy.position)
+  }
+
+  const originals = result.slice()
+  for (const anchor of originals) {
+    for (let ring = 1; ring <= rings; ring++) {
+      const radius = targetSpacing * ring
+      const sides = 6 * ring
+      const phase = random() * Math.PI * 2
+      for (let i = 0; i < sides; i++) {
+        const angle = phase + (i / sides) * Math.PI * 2
+        const jitter = (random() - 0.5) * targetSpacing * 0.18
+        const x = anchor.position.x + Math.cos(angle) * (radius + jitter)
+        const z = anchor.position.z + Math.sin(angle) * (radius + jitter)
+        if (tooClose(x, z)) continue
+        if (!insideFootprint(x, z)) continue
+
+        const quaternion = anchor.quaternion.clone()
+        quaternion.multiply(
+          new THREE.Quaternion().setFromAxisAngle(yawAxis, (random() - 0.5) * 0.7)
+        )
+        const fill: FoliagePlacement = {
+          position: new THREE.Vector3(x, anchor.position.y + (random() - 0.5) * 0.35, z),
+          quaternion,
+          scale: anchor.scale.clone().multiplyScalar(0.92 + random() * 0.16)
+        }
+        result.push(fill)
+        pushCell(occupied, x, z, fill.position)
+      }
+    }
+  }
+
+  return result
+}
+
 export async function loadFoliagePoints(
   url: string,
   signal?: AbortSignal
