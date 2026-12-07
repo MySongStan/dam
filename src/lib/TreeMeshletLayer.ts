@@ -47,7 +47,7 @@ const SPECIES: SpeciesDef[] = [
   }
 ]
 
-const PLACEMENT_MIN_SPACING = 6.0
+const PLACEMENT_MIN_SPACING = 9.5
 /** Metres: below → mid leaf cards; above → ez-tree billboard impostor. */
 const LEAF_NEAR_DISTANCE = 650
 const LEAF_NEAR_HYSTERESIS = 80

@@ -70,7 +70,7 @@ const TREE_SPECIES: TreeSpecies[] = [
  * reads as a continuous carpet (fig.1). Thin only rejects accidental overlaps.
  */
 /** Authored points are ~9 m apart; only drop accidental overlaps. */
-const PLACEMENT_MIN_SPACING = 6.0
+const PLACEMENT_MIN_SPACING = 9.5
 
 interface LodDetail {
   sectionStride?: number

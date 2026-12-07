@@ -9,6 +9,7 @@ import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js'
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { GUI } from 'three/addons/libs/lil-gui.module.min.js'
 import { MeshletDrawingPipeline } from 'three/addons/pipelines/MeshletDrawingPipeline.js'
+import { allowMeshletsWithLogarithmicDepth } from '../lib/meshletLogDepthCompat'
 import { getSunDirectionECEF } from '@takram/three-atmosphere'
 import { AtmosphereContext, AtmosphereLight, AtmosphereLightNode, skyBackground, skyEnvironment } from '@takram/three-atmosphere/webgpu'
 import { Ellipsoid, Geodetic, radians } from '@takram/three-geospatial'
@@ -69,7 +70,7 @@ const TREE_RENDER_MODE_LABELS: Record<TreeRenderMode, string> = {
 }
 
 const DEFAULT_TREE_OPTIONS = {
-  scale: 1,
+  scale: 1.4,
   windStrength: 0.5,
   windFrequency: 0.5,
   castShadow: true,
@@ -77,7 +78,7 @@ const DEFAULT_TREE_OPTIONS = {
   // Near-white multiply so baked tint stays bright.
   leafColor: '#ffffff',
   barkColor: '#ffffff',
-  renderMode: 'gpuCull' as TreeRenderMode
+  renderMode: 'meshlet' as TreeRenderMode
 }
 
 const containerRef = ref<HTMLDivElement | null>(null)
@@ -927,16 +928,29 @@ function applyCameraView(
   controls.update()
 }
 
+const FOG_COLOR = 0xb8d4f0
+/** Thin distant haze — late start, long ramp. */
+const FOG_NEAR = 3000
+const FOG_FAR = 14000
+/** Fog stays off until the pierce-in lands on the preset view. */
+let fogAllowed = false
+
+function clearSceneFog() {
+  if (scene) scene.fog = null
+}
+
 function applyFogForView() {
-  if (!scene || !camera || !controls) return
-  const distance = camera.position.distanceTo(controls.target)
-  const fogNear = Math.max(distance * 0.8, 2000)
-  const fogFar = Math.max(distance * 6, camera.far * 0.85)
+  if (!scene) return
+  if (!fogAllowed) {
+    clearSceneFog()
+    return
+  }
   if (scene.fog instanceof THREE.Fog) {
-    scene.fog.near = fogNear
-    scene.fog.far = fogFar
+    scene.fog.near = FOG_NEAR
+    scene.fog.far = FOG_FAR
+    scene.fog.color.setHex(FOG_COLOR).multiplyScalar(UNLIT_COLOR_SCALE)
   } else {
-    scene.fog = new THREE.Fog(0xd8e2ea, fogNear, fogFar)
+    scene.fog = new THREE.Fog(FOG_COLOR, FOG_NEAR, FOG_FAR)
     scene.fog.color.multiplyScalar(UNLIT_COLOR_SCALE)
   }
 }
@@ -1045,7 +1059,8 @@ async function flyThroughCloudsToPreset(): Promise<void> {
   diveStart.y = above
 
   applyCameraView({ position: diveStart, target }, { fitClip: true })
-  applyFogForView()
+  fogAllowed = false
+  clearSceneFog()
 
   const duration = Math.max(presetFlightDuration, 4.2)
   loadingStage.value = '穿过云层…'
@@ -1058,10 +1073,11 @@ async function flyThroughCloudsToPreset(): Promise<void> {
   } finally {
     // Always land on the configured preset, even if the flight ticker stalled.
     applyCameraView(PRESET_VIEW, { fitClip: true })
-    applyFogForView()
     if (controls) controls.enabled = true
     cameraFlight = null
     introFlying.value = false
+    fogAllowed = true
+    applyFogForView()
   }
 }
 
@@ -1459,9 +1475,11 @@ function disposeTreeScatter() {
 
 function ensureMeshletPipeline() {
   if (!renderer || meshletPipeline) return meshletPipeline
+  allowMeshletsWithLogarithmicDepth()
+  // HZB occlusion assumes perspective depth; disable when log-depth is on.
   meshletPipeline = new MeshletDrawingPipeline({
     lodThreshold: 1.25,
-    occlusionCulling: true,
+    occlusionCulling: renderer.logarithmicDepthBuffer !== true,
     depthPrepass: true,
     minScreenRadius: 1,
     coarseScreenRadius: 8
@@ -1486,11 +1504,6 @@ function applyDrawingPipelineForTreeMode(mode: TreeRenderMode) {
     if (pipeline) renderer.drawingPipeline = pipeline
   } else if (standardPipeline) {
     renderer.drawingPipeline = standardPipeline
-  }
-  if (camera) {
-    // No log-depth (required for meshlets); keep near pushed out for precision.
-    camera.near = 10
-    camera.updateProjectionMatrix()
   }
 }
 
@@ -2219,10 +2232,8 @@ async function loadAllModels() {
     progressText.value = '未在 public/models 下找到可加载的 .glb/.gltf 模型。'
     loadingStage.value = '未找到模型'
     loadingProgress.value = 1
-    if (scene.fog instanceof THREE.Fog) {
-      scene.fog.near = 50
-      scene.fog.far = 500
-    }
+    fogAllowed = true
+    applyFogForView()
     sceneLoading.value = false
     return
   }
@@ -2364,18 +2375,16 @@ async function initScene() {
   }
 
   try {
-    // MeshletDrawingPipeline disables itself when logarithmicDepthBuffer is on.
-    // Keep log-depth off so GPU-cull / meshlet tree modes share one renderer;
-    // camera.near is raised for far-scene precision without log-depth.
     renderer = new THREE.WebGPURenderer({
       antialias: true,
-      logarithmicDepthBuffer: false
+      logarithmicDepthBuffer: true
     })
     await renderer.init() // WebGPU 必须先异步初始化后才能渲染
 
     if (disposed) return
 
     standardPipeline = renderer.drawingPipeline
+    allowMeshletsWithLogarithmicDepth()
     ensureMeshletPipeline()
     applyDrawingPipelineForTreeMode(treeOptions.renderMode)
 
@@ -2420,8 +2429,10 @@ async function initScene() {
     if (loadedSceneConfig) applySceneConfig(loadedSceneConfig)
 
     // Sky first: park above the cloud deck so the later dive has somewhere to fall from.
+    // Keep fog off until the pierce-in finishes — otherwise the dive is a grey soup.
     applyCameraView(INTRO_VIEW)
-    applyFogForView()
+    fogAllowed = false
+    clearSceneFog()
 
     resizeHandler = onResize
     window.addEventListener('resize', resizeHandler)
@@ -2490,6 +2501,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
+  fogAllowed = false
   abortController?.abort()
   if (cameraFlight) {
     cameraFlight.resolve()
