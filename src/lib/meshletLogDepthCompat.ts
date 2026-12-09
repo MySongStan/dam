@@ -24,6 +24,7 @@ export function allowMeshletsWithLogarithmicDepth() {
       backend: { isWebGPUBackend?: boolean }
       getRenderTarget: () => {
         isCubeRenderTarget?: boolean
+        isRenderTarget?: boolean
         depth: number
       } | null
       getRenderObjectFunction: () => unknown
@@ -47,7 +48,8 @@ export function allowMeshletsWithLogarithmicDepth() {
     const renderTarget = renderer.getRenderTarget()
     if (
       renderTarget !== null &&
-      (renderTarget.isCubeRenderTarget === true || renderTarget.depth > 1)
+      ((renderTarget as { isCubeRenderTarget?: boolean }).isCubeRenderTarget === true ||
+        renderTarget.depth > 1)
     ) {
       return
     }

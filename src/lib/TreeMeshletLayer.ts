@@ -14,6 +14,12 @@ import {
   uv
 } from 'three/tsl'
 import { thinFoliagePlacements, type FoliagePlacement } from './FoliagePoints'
+import {
+  applySeasonLeafColor,
+  isEvergreenPreset,
+  readLeafMeanLuminance,
+  setSeasonLeafTint
+} from './TreeSeason'
 
 /**
  * Hybrid tree field for MeshletDrawingPipeline:
@@ -27,29 +33,33 @@ interface SpeciesDef {
   preset: string
   weight: number
   leafLift: THREE.Color
+  evergreen?: boolean
 }
 
 const SPECIES: SpeciesDef[] = [
   {
+    preset: 'Pine Large',
+    weight: 0.64,
+    evergreen: true,
+    leafLift: new THREE.Color(1.12, 1.48, 1.02)
+  },
+  {
     preset: 'Pine Medium',
-    weight: 0.48,
+    weight: 0.26,
+    evergreen: true,
     leafLift: new THREE.Color(1.15, 1.45, 1.05)
   },
   {
+    // Last entry takes the remainder, so this stays a sparse accent.
     preset: 'Oak Medium',
-    weight: 0.32,
+    weight: 0.1,
     leafLift: new THREE.Color(1.1, 1.4, 1.0)
-  },
-  {
-    preset: 'Pine Small',
-    weight: 0.2,
-    leafLift: new THREE.Color(1.12, 1.48, 1.02)
   }
 ]
 
-const PLACEMENT_MIN_SPACING = 9.5
+const PLACEMENT_MIN_SPACING = 8.5
 /** Metres: below → mid leaf cards; above → ez-tree billboard impostor. */
-const LEAF_NEAR_DISTANCE = 650
+const LEAF_NEAR_DISTANCE = 1050
 const LEAF_NEAR_HYSTERESIS = 80
 const LOD_MOVE_EPS_SQ = 4
 
@@ -173,7 +183,7 @@ function makeBarkMaterial(source: THREE.Material): THREE.MeshStandardNodeMateria
 function makeLeafMaterial(
   source: THREE.Material,
   leafLift: THREE.Color,
-  opts: { wind: boolean; name: string }
+  opts: { wind: boolean; name: string; evergreen: boolean }
 ): { material: THREE.MeshStandardNodeMaterial; uniforms: LeafUniforms } {
   const src = (
     Array.isArray(source) ? source[0] : source
@@ -181,7 +191,9 @@ function makeLeafMaterial(
   const material = new THREE.MeshStandardNodeMaterial()
   material.name = opts.name
   material.map = src.map ?? null
-  material.color.copy(src.color).multiply(leafLift)
+  // leafLift lives on material.color so materialColor (= map × color) stays correct;
+  // season palette tint stays near-white (set after applySeasonLeafColor).
+  material.color.copy(leafLift)
   // DoubleSide + alphaTestNode ⇒ MeshletDrawingPipeline rejects these on purpose.
   material.side = THREE.DoubleSide
   material.alphaTest = 0.3
@@ -212,6 +224,12 @@ function makeLeafMaterial(
     const distance = length(positionWorld.sub(cameraPosition))
     return mix(float(0.3), float(0.12), smoothstep(350, 1100, distance))
   })()
+
+  applySeasonLeafColor(material, {
+    evergreen: opts.evergreen,
+    leafTint: new THREE.Color(0xffffff),
+    meanLuminance: readLeafMeanLuminance(src)
+  })
 
   const uniforms: LeafUniforms = {
     uTime,
@@ -284,8 +302,9 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
 
     const host = new Tree()
     host.loadPreset(def.preset)
-    host.options.leaves.tint = 0x9ee87a
+    host.options.leaves.tint = 0xffffff
     host.generate()
+    const evergreen = def.evergreen ?? host.isEvergreen ?? isEvergreenPreset(def.preset)
 
     // One bark template per species → meshlet clusters once, not per instance.
     const barkGeometry = host.createGeometry({})
@@ -317,19 +336,24 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     const barkMaterial = makeBarkMaterial(host.branchesMesh.material as THREE.Material)
     const nearLeaf = makeLeafMaterial(host.leavesMesh.material as THREE.Material, def.leafLift, {
       wind: true,
-      name: 'meshlet-leaves-near'
+      name: 'meshlet-leaves-near',
+      evergreen
     })
     const farLeaf = makeLeafMaterial(host.leavesMesh.material as THREE.Material, def.leafLift, {
       wind: false,
-      name: 'meshlet-leaves-far'
+      name: 'meshlet-leaves-far',
+      evergreen
     })
 
     const barkBase = barkMaterial.color.clone()
-    const leafNearBase = nearLeaf.material.color.clone()
-    const leafFarBase = farLeaf.material.color.clone()
+    const leafNearBase = def.leafLift.clone()
+    const leafFarBase = def.leafLift.clone()
     barkMaterial.color.copy(barkBase).multiply(barkTint)
+    // GUI leaf tint multiplies albedo; season palette uses a separate near-white tint.
     nearLeaf.material.color.copy(leafNearBase).multiply(leafTint)
     farLeaf.material.color.copy(leafFarBase).multiply(leafTint)
+    setSeasonLeafTint(nearLeaf.material, leafTint)
+    setSeasonLeafTint(farLeaf.material, leafTint)
     nearLeaf.uniforms.uWindStrength.value.set(runtime.windStrength, 0, runtime.windStrength)
     nearLeaf.uniforms.uWindFrequency.value = runtime.windFrequency
 
@@ -507,6 +531,8 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
       for (const batch of batches) {
         batch.leafNearMaterial.color.copy(batch.leafNearBase).multiply(leafTint)
         batch.leafFarMaterial.color.copy(batch.leafFarBase).multiply(leafTint)
+        setSeasonLeafTint(batch.leafNearMaterial, leafTint)
+        setSeasonLeafTint(batch.leafFarMaterial, leafTint)
       }
     },
     setBarkColor(value) {

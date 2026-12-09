@@ -13,7 +13,7 @@
     "postinstall": "node scripts/patch-takram-r187.mjs"
   },
   "dependencies": {
-    "@dgreenheck/ez-tree": "file:../../ez-tree-webgpu/dgreenheck-ez-tree-1.1.0.tgz",
+    "@dgreenheck/ez-tree": "file:../../ez-tree-webgpu/dgreenheck-ez-tree-1.4.4.tgz",
     "@takram/three-atmosphere": "^0.19.1",
     "@takram/three-geospatial": "^0.9.1",
     "postprocessing": "^6.39.6",

@@ -23,6 +23,14 @@ export interface SceneConfig {
     sunGlare?: number
     backlight?: number
   }
+  /** Vegetation season driven by ez-tree seasonCycle. */
+  trees?: {
+    season?: 'spring' | 'summer' | 'autumn' | 'winter'
+    /** 0…1 how strongly the season palette replaces leaf texture. */
+    seasonAmount?: number
+    /** Follow atmosphere dayOfYear when true. */
+    linkSeasonToDay?: boolean
+  }
   lighting?: {
     sunIntensity?: number
     directSun?: boolean

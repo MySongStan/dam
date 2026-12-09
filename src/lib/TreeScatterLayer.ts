@@ -16,6 +16,12 @@ import { CENTER, MeshBVH } from 'three-mesh-bvh'
 import { Billboard, Tree } from '@dgreenheck/ez-tree'
 import { thinFoliagePlacements, type FoliagePlacement } from './FoliagePoints'
 import { createTreeGpuCull, type TreeGpuCullHandle } from './TreeGpuCull'
+import {
+  applySeasonLeafColor,
+  isEvergreenPreset,
+  readLeafMeanLuminance,
+  setSeasonLeafTint
+} from './TreeSeason'
 
 /**
  * Instanced LOD tree field.
@@ -46,22 +52,23 @@ interface TreeSpecies {
 const TREE_SPECIES: TreeSpecies[] = [
   {
     preset: 'Pine Medium',
-    weight: 0.48,
+    weight: 0.56,
     heightFactor: 1.15,
     // Bright vivid green — lift value hard so midday maps don't read muddy.
     leafLift: new THREE.Color(1.15, 1.45, 1.05)
   },
   {
-    preset: 'Oak Medium',
-    weight: 0.32,
-    heightFactor: 1.0,
-    leafLift: new THREE.Color(1.1, 1.4, 1.0)
-  },
-  {
     preset: 'Pine Small',
-    weight: 0.2,
+    weight: 0.34,
     heightFactor: 0.78,
     leafLift: new THREE.Color(1.12, 1.48, 1.02)
+  },
+  {
+    // Last entry takes the remainder, so this stays a sparse accent.
+    preset: 'Oak Medium',
+    weight: 0.1,
+    heightFactor: 1.0,
+    leafLift: new THREE.Color(1.1, 1.4, 1.0)
   }
 ]
 
@@ -391,7 +398,8 @@ function isSubmerged(
  * Distance visibility is handled by the four LOD geometries' leafScale values.
  */
 function createInstancedLeafMaterial(
-  sourceMaterial: THREE.Material | THREE.Material[]
+  sourceMaterial: THREE.Material | THREE.Material[],
+  opts: { evergreen: boolean; leafTint: THREE.Color }
 ): THREE.MeshStandardNodeMaterial {
   const source = (Array.isArray(sourceMaterial) ? sourceMaterial[0] : sourceMaterial) as
     THREE.MeshStandardNodeMaterial
@@ -400,7 +408,8 @@ function createInstancedLeafMaterial(
   material.name = 'instanced-leaves'
   // Custom material: no aCenter/growth position node, so instancing stays intact.
   material.map = source.map ?? null
-  material.color.copy(source.color)
+  // Authored lift on material.color; season palette tint stays white unless GUI overrides.
+  material.color.copy(opts.leafTint)
   material.side = THREE.DoubleSide
   material.alphaTest = 0.3
   material.metalness = 0
@@ -436,6 +445,12 @@ function createInstancedLeafMaterial(
     return mix(float(0.3), float(0.12), smoothstep(350, 1100, distance))
   })()
 
+  applySeasonLeafColor(material, {
+    evergreen: opts.evergreen,
+    leafTint: new THREE.Color(0xffffff),
+    meanLuminance: readLeafMeanLuminance(source)
+  })
+
   material.userData.uniforms = { uTime, uWindStrength, uWindFrequency, uWindScale }
   return material
 }
@@ -452,8 +467,11 @@ function tintTargets(material: THREE.Material | THREE.Material[]): TintedColor[]
 
 function applyColorTint(targets: TintedColor[], tint: THREE.Color) {
   for (const target of targets) {
+    const next = target.baseColor.clone().multiply(tint)
     const color = (target.material as THREE.MeshStandardMaterial).color
-    color.copy(target.baseColor).multiply(tint)
+    color.copy(next)
+    // Season palette tint follows the GUI multiply (default white).
+    setSeasonLeafTint(target.material, tint)
   }
 }
 
@@ -462,22 +480,21 @@ function buildTemplate(species: TreeSpecies, targetHeight: number): TreeTemplate
   // Never call generate()/loadPreset() again after this point.
   const tree = new Tree()
   tree.loadPreset(species.preset)
-
-  // Light leafy green (user: still too dark before). Avoid yellow Aspen tint.
-  tree.options.leaves.tint = 0x9ee87a
+  tree.options.leaves.tint = 0xffffff
   tree.generate()
+  const evergreen = tree.isEvergreen || isEvergreenPreset(species.preset)
+  const leafTint = (species.leafLift ?? new THREE.Color(1, 1, 1)).clone()
 
   // Replace the stock leaf material (which contains the instancing-unsafe
   // aCenter/distance node) with the instanced-safe version. tree.update() reads
   // tree.leavesMesh.material.userData.uniforms.uTime, so wind keeps working.
-  // Leaf lift is baked into the material before tintTargets snapshots baseColor.
   const originalLeafMaterials = Array.isArray(tree.leavesMesh.material)
     ? tree.leavesMesh.material
     : [tree.leavesMesh.material]
-  const instancedLeafMaterial = createInstancedLeafMaterial(tree.leavesMesh.material)
-  if (species.leafLift) {
-    instancedLeafMaterial.color.multiply(species.leafLift)
-  }
+  const instancedLeafMaterial = createInstancedLeafMaterial(tree.leavesMesh.material, {
+    evergreen,
+    leafTint
+  })
   tree.leavesMesh.material = instancedLeafMaterial
   for (const material of originalLeafMaterials) material.dispose()
 

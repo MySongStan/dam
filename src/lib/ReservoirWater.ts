@@ -438,7 +438,7 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   // The scene without the water, which is drawn after everything solid.
   const sceneDepth: ShaderNode = viewportDepthTexture()
   /** View-space z of the scene (perspective or logarithmic depth buffer). */
-  const depthSampleToViewZ = Fn(([depth]: [ShaderNode], builder) => {
+  const depthSampleToViewZ = Fn(([depth]: [ShaderNode], builder: { renderer: { logarithmicDepthBuffer?: boolean } }) => {
     if (builder.renderer.logarithmicDepthBuffer === true) {
       return logarithmicDepthToViewZ(depth, cameraNear, cameraFar)
     }

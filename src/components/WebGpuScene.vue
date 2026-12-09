@@ -14,7 +14,8 @@ import { getSunDirectionECEF } from '@takram/three-atmosphere'
 import { AtmosphereContext, AtmosphereLight, AtmosphereLightNode, skyBackground, skyEnvironment } from '@takram/three-atmosphere/webgpu'
 import { Ellipsoid, Geodetic, radians } from '@takram/three-geospatial'
 import { lensFlare, type LensFlareNode } from '@takram/three-geospatial/webgpu'
-import { cameraPosition, color, context, Fn, materialColor, pass } from 'three/tsl'
+import BloomNode, { bloom } from 'three/addons/tsl/display/BloomNode.js'
+import { add, cameraPosition, color, context, Fn, materialColor, mrt, output, pass, vec4 } from 'three/tsl'
 import { createReservoirWater, type ReservoirWaterHandle } from '../lib/ReservoirWater'
 import { SunGlareNode } from '../lib/SunGlareNode'
 import { createBacklightVeil, type BacklightVeilHandle } from '../lib/BacklightVeil'
@@ -23,6 +24,18 @@ import { VOLUME_CLOUD_LAYER, createVolumeCloudLayer, loadVolumeCloudTextures, ty
 import { loadFoliagePoints, type FoliagePlacement } from '../lib/FoliagePoints'
 import { createTreeScatter, type TreeScatterHandle } from '../lib/TreeScatterLayer'
 import { createTreeMeshlet, type TreeMeshletHandle } from '../lib/TreeMeshletLayer'
+import { attachRoadHighlight, type RoadHighlightHandle } from '../lib/RoadHighlight'
+import { isDaBaRoadMesh, isRoadAsphaltMaterial } from '../lib/RoadSurface'
+import {
+  Season,
+  SEASON_LABELS,
+  SEASONS,
+  seasonCycle,
+  setTreeSeason,
+  syncTreeSeasonFromDayOfYear,
+  updateTreeSeason,
+  type SeasonId
+} from '../lib/TreeSeason'
 import { createColorGrade, type ColorGrade } from '../lib/ColorGrade'
 import {
   buildMaterialPatchPackage,
@@ -70,7 +83,7 @@ const TREE_RENDER_MODE_LABELS: Record<TreeRenderMode, string> = {
 }
 
 const DEFAULT_TREE_OPTIONS = {
-  scale: 1.4,
+  scale: 1.7,
   windStrength: 0.5,
   windFrequency: 0.5,
   castShadow: true,
@@ -176,6 +189,8 @@ let atmosphereEnvironment: ReturnType<typeof skyEnvironment> | null = null
 let atmosphereDate = new Date(ATMOSPHERE_DATE)
 let atmosphereTimeOfDay = 12
 let atmosphereDayOfYear = dayOfYear(ATMOSPHERE_DATE)
+/** When true, changing atmosphere dayOfYear also drives tree season. */
+let linkSeasonToDay = true
 let sunIntensity = 0.9
 const worldUpECEF = new THREE.Vector3()
 let animationId = 0
@@ -205,6 +220,7 @@ let waterNormalMap0: THREE.Texture | null = null
 let waterNormalMap1: THREE.Texture | null = null
 let reservoirWater: ReservoirWaterHandle | null = null
 let treeScatter: TreeScatterHandle | TreeMeshletHandle | null = null
+let roadHighlight: RoadHighlightHandle | null = null
 let meshletPipeline: MeshletDrawingPipeline | null = null
 let standardPipeline: THREE.StandardDrawingPipeline | null = null
 let cachedTreePlacements: FoliagePlacement[] | null = null
@@ -231,6 +247,7 @@ let cameraFlight: CameraFlight | null = null
 let debugGui: GUI | null = null
 let renderPipeline: THREE.RenderPipeline | null = null
 let scenePass: ReturnType<typeof pass> | null = null
+let roadBloom: BloomNode | null = null
 let colorGrade: ColorGrade | null = null
 let lensFlareNode: LensFlareNode | null = null
 /** When false the flare stays out of the pipeline so it costs nothing. */
@@ -254,7 +271,10 @@ function applyLensFlareStrength(strength: number) {
 
 function rebuildPipelineOutput() {
   if (!renderPipeline || !scenePass || !colorGrade) return
-  const color = lensFlareEnabled && lensFlareNode ? lensFlareNode : scenePass
+  const base = lensFlareEnabled && lensFlareNode ? lensFlareNode : scenePass
+  // Lens flare and the scene pass are both color nodes. The TSL `add` overloads
+  // do not list that union, so the arguments are widened here.
+  const color = roadBloom ? add(base as never, roadBloom as never) : base
   renderPipeline.outputNode = colorGrade.apply(color)
   renderPipeline.needsUpdate = true
 }
@@ -425,19 +445,6 @@ function codeMaterialRules(): MaterialInterventionRule[] {
       })
     },
     {
-      id:"road-texture-make",
-      match:{
-        when:(ctx)=>['Standard_19','Standard_22','Standard_23','Standard_24',"19_Default_7403","qweqed_21","qwwe20","wq19","Navisworks material3"].includes( ctx.materialName)||false       
-      },
-      nodes:()=>({
-        colorNode: Fn(()=>{
-          const {colorNode}=createTextureNode('./textures/dam/SM_MSSK_HP_24_2_2_Tex.PNG',new THREE.Vector2(0.01,0.01))
-          return  colorNode.mul(materialColor)
-        })(),    
-        emissiveNode:color(0x000000)    
-      })
-    },
-    {
       id:"dam-texture-make-down",
       match:{material:'Standard_20'},
       nodes:()=>({
@@ -451,11 +458,24 @@ function codeMaterialRules(): MaterialInterventionRule[] {
     {
       id:"dam-texture-make-down-color",
       match:{
-        when:(ctx)=>["Material #111","Material #110",].includes( ctx.materialName)||false       
+        when:(ctx)=>["Material #111",'Standard_19'].includes( ctx.materialName)||false       
       },
       nodes:()=>({
         colorNode: Fn(()=>{
           const {colorNode}=createTextureNode('./textures/dam/SM_MSSK_HP_24_2_2_Tex.PNG',new THREE.Vector2(0.01,0.01))
+          return  colorNode.mul(color(0xABA9A9))
+        })(),    
+        emissiveNode:color(0x000000)    
+      })
+    },
+    {
+      id:"jst-texture-make-down-color",
+      match:{
+        when:(ctx)=>["Material #110",].includes( ctx.materialName)||false       
+      },
+      nodes:()=>({
+        colorNode: Fn(()=>{
+          const {colorNode}=createTextureNode('./textures/dam/SM_MSSK_HP_10.jpg',new THREE.Vector2(10,10))
           return  colorNode.mul(color(0xABA9A9))
         })(),    
         emissiveNode:color(0x000000)    
@@ -656,6 +676,13 @@ function buildCurrentSceneConfig(): SceneConfig {
       sunGlare: Number(sunGlare?.glare.value ?? 1),
       backlight: Number(backlightVeil?.strength.value ?? 1)
     },
+    trees: {
+      season: (
+        SEASONS.includes(seasonCycle.season) ? seasonCycle.season : Season.Summer
+      ) as 'spring' | 'summer' | 'autumn' | 'winter',
+      seasonAmount: Number(seasonCycle.amount),
+      linkSeasonToDay: linkSeasonToDay
+    },
     lighting: {
       sunIntensity,
       directSun: Boolean(atmosphereLight?.direct.value ?? true),
@@ -743,6 +770,9 @@ function applySceneConfig(cfg: SceneConfig) {
       if (volumeCloud) volumeCloud.params.silverLining.value = cfg.atmosphere.backlight
     }
   }
+
+  applyTreeSeasonConfig(cfg)
+  if (!cfg.trees && linkSeasonToDay) syncTreeSeasonFromDayOfYear(atmosphereDayOfYear, 0)
 
   if (cfg.lighting) {
     if (typeof cfg.lighting.sunIntensity === 'number') {
@@ -1093,6 +1123,7 @@ function collectOpacityEntries(root: THREE.Object3D): OpacityEntry[] {
   root.traverse((object) => {
     const mesh = object as THREE.Mesh
     if (!(mesh as THREE.Mesh & { isMesh?: boolean }).isMesh) return
+    if (mesh.userData.noFade) return
     const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
     for (const material of materials) {
       if (!material) continue
@@ -1253,6 +1284,22 @@ function setAtmosphereTime(hours: number) {
 function setAtmosphereDay(day: number) {
   atmosphereDayOfYear = day
   applyAtmosphereDate()
+  if (linkSeasonToDay) syncTreeSeasonFromDayOfYear(atmosphereDayOfYear, 1.2)
+}
+
+function applyTreeSeasonConfig(cfg: SceneConfig) {
+  if (!cfg.trees) return
+  if (typeof cfg.trees.linkSeasonToDay === 'boolean') {
+    linkSeasonToDay = cfg.trees.linkSeasonToDay
+  }
+  if (typeof cfg.trees.seasonAmount === 'number') {
+    seasonCycle.amount = THREE.MathUtils.clamp(cfg.trees.seasonAmount, 0, 1)
+  }
+  if (cfg.trees.season && SEASONS.includes(cfg.trees.season)) {
+    setTreeSeason(cfg.trees.season, 0)
+  } else if (linkSeasonToDay) {
+    syncTreeSeasonFromDayOfYear(atmosphereDayOfYear, 0)
+  }
 }
 
 function setupAtmosphere() {
@@ -1732,6 +1779,62 @@ function setupDebugPanel() {
       if (volumeCloud) volumeCloud.params.silverLining.value = value
     })
 
+  const seasonUiLabels: Record<string, string> = {
+    spring: '春',
+    summer: '夏',
+    autumn: '秋',
+    winter: '冬'
+  }
+  const seasonFolder = gui.addFolder('季节 / 树叶')
+  const seasonParams = {
+    seasonLabel: seasonUiLabels[seasonCycle.season] ?? SEASON_LABELS[seasonCycle.season] ?? seasonCycle.season,
+    amount: Number(seasonCycle.amount),
+    linkToDay: linkSeasonToDay,
+    autoCycle: seasonCycle.cycleSeconds > 0,
+    cycleSeconds: Math.max(seasonCycle.cycleSeconds, 20)
+  }
+  seasonFolder
+    .add(seasonParams, 'seasonLabel', SEASONS.map((id) => seasonUiLabels[id] ?? SEASON_LABELS[id] ?? id))
+    .name('季节')
+    .onChange((label: string) => {
+      const id =
+        (Object.entries(seasonUiLabels).find(([, text]) => text === label)?.[0] as SeasonId | undefined) ??
+        (SEASONS.includes(label) ? (label as SeasonId) : Season.Summer)
+      linkSeasonToDay = false
+      seasonParams.linkToDay = false
+      setTreeSeason(id, 2)
+      seasonParams.seasonLabel = seasonUiLabels[id] ?? id
+    })
+  seasonFolder
+    .add(seasonParams, 'amount', 0, 1, 0.01)
+    .name('换色强度')
+    .onChange((value: number) => {
+      seasonCycle.amount = value
+    })
+  seasonFolder
+    .add(seasonParams, 'linkToDay')
+    .name('跟随日期')
+    .onChange((value: boolean) => {
+      linkSeasonToDay = value
+      if (value) {
+        syncTreeSeasonFromDayOfYear(atmosphereDayOfYear, 1.5)
+        seasonParams.seasonLabel =
+          seasonUiLabels[seasonCycle.season] ?? SEASON_LABELS[seasonCycle.season] ?? seasonCycle.season
+      }
+    })
+  seasonFolder
+    .add(seasonParams, 'autoCycle')
+    .name('自动轮换')
+    .onChange((value: boolean) => {
+      seasonCycle.setCycleSeconds(value ? Math.max(seasonParams.cycleSeconds, 8) : 0)
+    })
+  seasonFolder
+    .add(seasonParams, 'cycleSeconds', 8, 120, 1)
+    .name('轮换秒数')
+    .onChange((value: number) => {
+      if (seasonParams.autoCycle) seasonCycle.setCycleSeconds(value)
+    })
+
   if (lensFlareNode) {
     const flareFolder = gui.addFolder('炫光')
     flareFolder
@@ -1920,6 +2023,53 @@ function setupDebugPanel() {
       .name('清澈度（米）')
       .onChange((value) => {
         water.params.clarity.value = value
+      })
+  }
+
+  if (roadHighlight) {
+    const highlight = roadHighlight
+    const roadParams = {
+      enabled: true,
+      coreColor: '#ffc21a',
+      rimColor: '#ff2a12',
+      intensity: 1,
+      speed: 0.7,
+      bloomStrength: Number(roadBloom?.strength.value ?? 0.32),
+      bloomRadius: Number(roadBloom?.radius.value ?? 0.42)
+    }
+    const roadFolder = gui.addFolder('道路')
+    roadFolder.add(roadParams, 'enabled').name('高亮闪烁').onChange((value: boolean) => {
+      highlight.setEnabled(value)
+    })
+    roadFolder.addColor(roadParams, 'coreColor').name('中线色').onChange((value: string) => {
+      highlight.setCoreColor(value)
+    })
+    roadFolder.addColor(roadParams, 'rimColor').name('边缘色').onChange((value: string) => {
+      highlight.setRimColor(value)
+    })
+    roadFolder
+      .add(roadParams, 'intensity', 0, 2, 0.01)
+      .name('强度')
+      .onChange((value: number) => {
+        highlight.setIntensity(value)
+      })
+    roadFolder
+      .add(roadParams, 'speed', 0.05, 3, 0.01)
+      .name('闪烁速度')
+      .onChange((value: number) => {
+        highlight.setSpeed(value)
+      })
+    roadFolder
+      .add(roadParams, 'bloomStrength', 0, 2, 0.01)
+      .name('光晕强度')
+      .onChange((value: number) => {
+        if (roadBloom) roadBloom.strength.value = value
+      })
+    roadFolder
+      .add(roadParams, 'bloomRadius', 0, 1, 0.01)
+      .name('光晕范围')
+      .onChange((value: number) => {
+        if (roadBloom) roadBloom.radius.value = value
       })
   }
 
@@ -2256,6 +2406,18 @@ async function loadAllModels() {
     } else {
       setModelShadowFlags(model, url)
       interveneImportedModel(model, url)
+      if (/SM_DaoLu/i.test(url)) {
+        roadHighlight?.dispose()
+        roadHighlight = attachRoadHighlight(model)
+      }
+      if (/SM_MS_DaBa/i.test(url)) {
+        model.traverse((obj) => {
+          const mesh = obj as THREE.Mesh
+          if (!(mesh as THREE.Mesh & { isMesh?: boolean }).isMesh) return
+          if (!isDaBaRoadMesh(mesh) && !isRoadAsphaltMaterial(mesh)) return
+          applyPolygonOffset(mesh.material, -2, -2)
+        })
+      }
     }
     modelGroup!.add(model)
   }
@@ -2414,6 +2576,26 @@ async function initScene() {
     setupAtmosphere()
 
     scenePass = pass(scene, camera)
+    // Road highlight writes `roadGlow`. Bloom that target only, so the sunlit
+    // terrain and the dam do not grow a halo. The sun still uses lens flare.
+    const roadMrt = mrt({
+      output,
+      roadGlow: vec4(0, 0, 0, 1)
+    })
+    roadMrt.setBlendMode('roadGlow', new THREE.BlendMode(THREE.AdditiveBlending))
+    scenePass.setMRT(roadMrt)
+    roadBloom = bloom(scenePass.getTextureNode('roadGlow'), 0.32, 0.42, 0.04)
+    roadBloom.smoothWidth.value = 0.08
+    const roadBloomTints: Array<[number, number, number]> = [
+      [1, 0.95, 0.4],
+      [1, 0.62, 0.12],
+      [1, 0.28, 0.05],
+      [0.85, 0.1, 0.02],
+      [0.5, 0.04, 0.01]
+    ]
+    roadBloomTints.forEach((rgb, index) => {
+      roadBloom?.bloomTintColors[index]?.set(rgb[0], rgb[1], rgb[2])
+    })
     // Ghosts, halo, bloom and spikes around the sun and other bright spots.
     lensFlareNode = lensFlare(scenePass)
     applyLensFlareStrength(lensFlareStrength)
@@ -2454,6 +2636,14 @@ async function initScene() {
           if (volumeCloud) volumeCloud.update(dt, camera.position.y)
           if (backlightVeil) backlightVeil.update(camera, dt)
           if (treeScatter) treeScatter.update(camera, now / 1000)
+          if (camera && controls && renderer.domElement) {
+            roadHighlight?.update(now / 1000, {
+              distance: camera.position.distanceTo(controls.target),
+              fovDeg: camera.fov,
+              heightPx: renderer.domElement.clientHeight
+            })
+          }
+          updateTreeSeason(now / 1000)
           if (cloudMirror) cloudMirror.update(renderer, camera, waterHeight)
           orthoDrape?.update(camera)
           if (renderPipeline) renderPipeline.render()
@@ -2537,6 +2727,8 @@ onBeforeUnmount(() => {
   }
   frameLastTime = 0
   disposeTreeScatter()
+  roadHighlight?.dispose()
+  roadHighlight = null
   cachedTreePlacements = null
   meshletPipeline = null
   standardPipeline = null
@@ -2557,6 +2749,8 @@ onBeforeUnmount(() => {
   }
   lensFlareNode?.dispose()
   lensFlareNode = null
+  roadBloom?.dispose()
+  roadBloom = null
   scenePass?.dispose()
   renderPipeline?.dispose()
   scenePass = null
@@ -2645,7 +2839,7 @@ onBeforeUnmount(() => {
         <div class="scene-loader__grain"></div>
         <div class="scene-loader__content">
           <p class="scene-loader__eyebrow">米市水库</p>
-          <h1 class="scene-loader__title">云上入场</h1>
+          <h1 class="scene-loader__title">三维场景模拟</h1>
           <p class="scene-loader__stage">{{ loadingStage }}</p>
           <div class="scene-loader__track" aria-hidden="true">
             <div class="scene-loader__fill" :style="{ width: `${Math.round(loadingProgress * 100)}%` }"></div>
