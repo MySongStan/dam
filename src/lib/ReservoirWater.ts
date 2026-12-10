@@ -847,7 +847,7 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   const handle: ReservoirWaterHandle = {
     meshes,
     params: { color, rippleStrength, rippleScale, clarity },
-    flowSpeed: 1.2,
+    flowSpeed: 5,
     get speedByWidth() {
       return Number(speedByWidth.value) > 0.5
     },

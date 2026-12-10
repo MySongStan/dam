@@ -110,6 +110,8 @@ const loading = ref(true)
 const sceneLoading = ref(true)
 /** True while the pierce-in camera flight is running (hides HUD). */
 const introFlying = ref(false)
+/** Debug chrome: parameter GUI, stats, status, tower controls, and the pick readout. */
+const showDebugUi = ref(!debugHiddenByUrl())
 const loadingProgress = ref(0)
 const loadingStage = ref('正在唤醒场景…')
 const progressText = ref('正在准备加载模型…')
@@ -1945,6 +1947,39 @@ async function switchTreeRenderMode(mode: TreeRenderMode) {
     }
   }
 
+function debugHiddenByUrl(): boolean {
+  const value = new URLSearchParams(window.location.search).get('debug')?.toLowerCase() ?? ''
+  return value === '0' || value === 'false' || value === 'off' || value === 'hide'
+}
+
+function setDebugUiVisible(visible: boolean) {
+  showDebugUi.value = visible
+  debugGui?.show(visible)
+  const url = new URL(window.location.href)
+  if (visible) url.searchParams.delete('debug')
+  else url.searchParams.set('debug', '0')
+  history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
+}
+
+function toggleDebugUi() {
+  setDebugUiVisible(!showDebugUi.value)
+}
+
+function onDebugUiKey(event: KeyboardEvent) {
+  if (event.key !== 'h' && event.key !== 'H') return
+  const target = event.target
+  if (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement ||
+    (target instanceof HTMLElement && target.isContentEditable)
+  ) {
+    return
+  }
+  event.preventDefault()
+  toggleDebugUi()
+}
+
 function setupDebugPanel() {
   if (debugGui || !containerRef.value || !scene || !renderer || !atmosphereContext) return
 
@@ -1970,7 +2005,7 @@ function setupDebugPanel() {
     volumeBrightness: Number(volumeCloud?.params.brightness.value ?? 1),
     // 水面
     waterColor: `#${((water?.params.color.value as THREE.Color | undefined) ?? new THREE.Color()).getHexString()}`,
-    flowSpeed: water?.flowSpeed ?? 0,
+    flowSpeed: water?.flowSpeed ?? 5,
     showFlow: water?.showFlow ?? false,
     speedByWidth: water?.speedByWidth ?? false,
     colorByWidth: water?.colorByWidth ?? false,
@@ -2499,6 +2534,7 @@ function setupDebugPanel() {
   }
 
   debugGui = gui
+  gui.show(showDebugUi.value)
 }
 
 /** Live PBR edits for materials brought in by the intervention pass. */
@@ -3028,12 +3064,14 @@ async function initScene() {
 }
 
 onMounted(() => {
+  window.addEventListener('keydown', onDebugUiKey)
   installIntakeTowerApi()
   void initScene()
 })
 
 onBeforeUnmount(() => {
   disposed = true
+  window.removeEventListener('keydown', onDebugUiKey)
   fogAllowed = false
   abortController?.abort()
   if (cameraFlight) {
@@ -3200,7 +3238,15 @@ onBeforeUnmount(() => {
     </Transition>
 
     <div v-if="errorMessage" class="overlay error">{{ errorMessage }}</div>
-    <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying" class="status-panel">
+    <button
+      v-if="!loading && !errorMessage && !sceneLoading && !introFlying"
+      type="button"
+      class="debug-toggle"
+      @click="toggleDebugUi"
+    >
+      {{ showDebugUi ? '隐藏调试' : '显示调试' }}
+    </button>
+    <div v-if="showDebugUi && !loading && !errorMessage && !sceneLoading && !introFlying" class="status-panel">
       <div class="status-text">{{ progressText }}</div>
       <div v-if="failedModels.length" class="status-error">
         <div>以下模型加载失败（已跳过，其余模型继续加载）：</div>
@@ -3209,7 +3255,7 @@ onBeforeUnmount(() => {
         </ul>
       </div>
     </div>
-    <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying" class="stats-panel">
+    <div v-if="showDebugUi && !loading && !errorMessage && !sceneLoading && !introFlying" class="stats-panel">
       <div class="stats-row"><span>帧率</span><span>{{ statsFps }} FPS</span></div>
       <div class="stats-row"><span>帧时间</span><span>{{ statsFrameMs }} ms</span></div>
       <div class="stats-row"><span>三角面</span><span>{{ statsTriangles }}</span></div>
@@ -3220,7 +3266,7 @@ onBeforeUnmount(() => {
       <div class="stats-row"><span>植被</span><span>{{ statsTrees }}</span></div>
     </div>
     <div
-      v-if="!loading && !errorMessage && !sceneLoading && !introFlying && towerLayerCount"
+      v-if="showDebugUi && !loading && !errorMessage && !sceneLoading && !introFlying && towerLayerCount"
       class="tower-panel"
     >
       <div class="pick-title">进水塔分层</div>
@@ -3234,7 +3280,7 @@ onBeforeUnmount(() => {
         <button type="button" @click="showIntakeTower(towerShown + 1)">加一层</button>
       </div>
     </div>
-    <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying && pickedModelName" class="pick-panel">
+    <div v-if="showDebugUi && !loading && !errorMessage && !sceneLoading && !introFlying && pickedModelName" class="pick-panel">
       <div class="pick-title">已拾取</div>
       <div class="pick-row"><span>模型</span><span>{{ pickedModelName }}</span></div>
       <div class="pick-row"><span>网格</span><span>{{ pickedMeshName }}</span></div>
@@ -3261,6 +3307,20 @@ onBeforeUnmount(() => {
   display: block;
   width: 100%;
   height: 100%;
+}
+
+.debug-toggle {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 21;
+  padding: 6px 10px;
+  border: 1px solid rgba(158, 208, 255, 0.35);
+  border-radius: 4px;
+  background: rgba(17, 19, 24, 0.72);
+  color: #f5f7fa;
+  font: 13px 'Noto Sans SC', sans-serif;
+  cursor: pointer;
 }
 
 .boot-overlay {
