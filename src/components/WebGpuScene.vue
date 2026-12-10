@@ -609,7 +609,7 @@ function codeMaterialRules(): MaterialInterventionRule[] {
       match: { material: /^M_MS_DX_/ },
       asNodeMaterial: 'standard',
       nodes: () => ({
-        colorNode: dxTerrainGrade!.colorNode
+        colorNode: dxTerrainGrade!.nearColorNode
       })
     },
     {

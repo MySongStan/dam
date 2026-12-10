@@ -66,8 +66,21 @@ function buildDxTerrainColorGrade() {
    */
   const deMagenta = uniform(0.85)
 
-  const colorNode = Fn(() => {
-    const input = materialColor.toVar()
+  /**
+   * Near-tile match. The high-res near photo (`M_MS_DX_*`) was shot brighter
+   * and hazier than the background photo (`M_DMS_DX_*`): raised black level,
+   * low contrast and chroma. These levels are applied to the near tiles only,
+   * before the shared grade, so the two meet without a pale seam.
+   */
+  const nearBlack = uniform(0.065)
+  const nearGain = uniform(0.72)
+  const nearSaturation = uniform(1.05)
+
+  const matchNear = (color: ReturnType<typeof vec3>) =>
+    saturation(color.sub(nearBlack).max(0).mul(nearGain), nearSaturation)
+
+  const buildNode = (near: boolean) => Fn(() => {
+    const input = (near ? matchNear(materialColor.rgb as never) : materialColor).toVar()
     const rgb = input.toVar()
 
     // De-magenta: where green sits below both red and blue the photo has a
@@ -145,6 +158,11 @@ function buildDxTerrainColorGrade() {
     return mix(input, rgb, strength)
   })()
 
+  /** Background tiles. */
+  const colorNode = buildNode(false)
+  /** Near tiles: level-matched to the background photo first. */
+  const nearColorNode = buildNode(true)
+
   return {
     params: {
       strength,
@@ -157,9 +175,13 @@ function buildDxTerrainColorGrade() {
       slopeTint,
       macroVariation,
       albedoCeiling,
-      deMagenta
+      deMagenta,
+      nearBlack,
+      nearGain,
+      nearSaturation
     },
-    colorNode
+    colorNode,
+    nearColorNode
   }
 }
 
