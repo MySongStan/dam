@@ -76,6 +76,11 @@ const LEAF_FAR_END = 6000
 const FAR_FADE_WIDTH = 600
 /** Shrink steps across the fade band; matrices are rewritten only when a step changes. */
 const FAR_FADE_STEPS = 16
+/** Instances are ordered front to back in rings this wide (metres). */
+const SORT_RING_WIDTH = 40
+const SORT_RINGS = 256
+/** Re-sort once the camera has travelled this far, even if no tree changed level. */
+const SORT_MOVE_DISTANCE = 30
 /** Instanced vec2 per tree: x per-tree colour value, y stand-level patch (see TreeSeason). */
 const TREE_VARIATION_ATTRIBUTE = 'treeVariation'
 /** Stand-level colour patches are about this many metres across. */
@@ -184,6 +189,10 @@ interface SpeciesBatch {
   leafInView: Uint8Array
   /** Far-impostor size in FAR_FADE_STEPS (FAR_FADE_STEPS = full size). */
   leafFade: Uint8Array
+  /** Distance ring from the camera (SORT_RING_WIDTH each); instances are written nearest ring first. */
+  leafRing: Uint8Array
+  /** Tree indices, nearest ring first (scratch for rebuildLeafBuckets). */
+  leafOrder: Uint32Array
   /** Canopy bounding sphere in model space of the near-leaf geometry. */
   canopySphere: THREE.Sphere
   /** Per-tree colour variation, two floats per tree (see TREE_VARIATION_ATTRIBUTE). */
@@ -308,6 +317,60 @@ function makeLeafMaterial(
   return { material, uniforms }
 }
 
+/**
+ * Opaque span of the ez-tree leaf textures along u (full height along v),
+ * measured from the PNGs with a small margin. Two thirds of a leaf card's
+ * pixels are transparent; the columns outside this span are entirely so.
+ */
+const LEAF_OPAQUE_U: Record<string, [number, number]> = {
+  pine: [0.09, 0.91],
+  oak: [0.155, 0.845]
+}
+
+/**
+ * Narrow every leaf quad to the opaque span of its texture. ez-tree emits four
+ * vertices per quad with uv (0,1) (0,0) (1,0) (1,1); rasterised area drops by
+ * 18–31% with no change on screen.
+ */
+function trimLeafCards(geometry: THREE.BufferGeometry, span: [number, number] | undefined) {
+  if (!span) return
+  const [u0, u1] = span
+  const uvAttr = geometry.getAttribute('uv') as THREE.BufferAttribute | undefined
+  if (!uvAttr || uvAttr.count % 4 !== 0) return
+  const a = new THREE.Vector3()
+  const b = new THREE.Vector3()
+  const lo = new THREE.Vector3()
+  const hi = new THREE.Vector3()
+  for (const name of ['position', 'normal']) {
+    const attr = geometry.getAttribute(name) as THREE.BufferAttribute | undefined
+    if (!attr) continue
+    for (let q = 0; q < attr.count; q += 4) {
+      // Edges (v0 → v3) at the top and (v1 → v2) at the bottom run along u.
+      for (const [left, right] of [
+        [q, q + 3],
+        [q + 1, q + 2]
+      ]) {
+        a.fromBufferAttribute(attr, left)
+        b.fromBufferAttribute(attr, right)
+        lo.lerpVectors(a, b, u0)
+        hi.lerpVectors(a, b, u1)
+        attr.setXYZ(left, lo.x, lo.y, lo.z)
+        attr.setXYZ(right, hi.x, hi.y, hi.z)
+      }
+    }
+    attr.needsUpdate = true
+  }
+  for (let q = 0; q < uvAttr.count; q += 4) {
+    uvAttr.setX(q, u0)
+    uvAttr.setX(q + 1, u0)
+    uvAttr.setX(q + 2, u1)
+    uvAttr.setX(q + 3, u1)
+  }
+  uvAttr.needsUpdate = true
+  geometry.computeBoundingBox()
+  geometry.computeBoundingSphere()
+}
+
 function ensureNormalAttribute(geometry: THREE.BufferGeometry) {
   if (!geometry.getAttribute('normal')) geometry.computeVertexNormals()
 }
@@ -394,23 +457,31 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     const leafFarGeometry = host.createGeometry({
       sectionStride: 16,
       segmentFactor: 0.18,
-      leafStride: 14,
+      leafStride: 28,
       leafScale: 3.6,
       billboard: Billboard.Double
     })
     leafFarGeometry.branches.dispose()
     ensureNormalAttribute(leafFarGeometry.leaves)
 
-    // A quarter of the far cards, each twice the size: the same canopy area.
+    // An eighth of the far-level card count at 1.45x the size. Card area per
+    // tree falls with each level (near ≈ 8 layers of cards over the crown,
+    // far ≈ 4, distant ≈ 2.5): scaling area up to match the count, as before,
+    // kept the fill cost of every level the same and made far crowns bulge.
     const leafDistantGeometry = host.createGeometry({
       sectionStride: 16,
       segmentFactor: 0.18,
-      leafStride: 56,
-      leafScale: 7.2,
+      leafStride: 112,
+      leafScale: 5.2,
       billboard: Billboard.Double
     })
     leafDistantGeometry.branches.dispose()
     ensureNormalAttribute(leafDistantGeometry.leaves)
+
+    const opaqueSpan = LEAF_OPAQUE_U[String(host.options.leaves.type)]
+    trimLeafCards(leafNearGeometry.leaves, opaqueSpan)
+    trimLeafCards(leafFarGeometry.leaves, opaqueSpan)
+    trimLeafCards(leafDistantGeometry.leaves, opaqueSpan)
 
     const barkMaterial = makeBarkMaterial(host.branchesMesh.material as THREE.Material)
     const nearLeaf = makeLeafMaterial(host.leavesMesh.material as THREE.Material, def.leafLift, {
@@ -470,6 +541,13 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     leafNear.frustumCulled = false
     leafFar.frustumCulled = false
     leafDistant.frustumCulled = false
+    // After the solid scene (order 0) and before the water (which copies the
+    // frame), nearest level first: with early depth rejection, the leaf layers
+    // and terrain hidden behind nearer crowns are not shaded. three would sort
+    // these by bounding-sphere centre, which is near the world origin for all.
+    leafNear.renderOrder = 1
+    leafFar.renderOrder = 2
+    leafDistant.renderOrder = 3
 
     const positions: THREE.Vector3[] = []
     const quaternions: THREE.Quaternion[] = []
@@ -479,6 +557,8 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     const leafLevel = new Int8Array(list.length)
     const leafInView = new Uint8Array(list.length)
     const leafFade = new Uint8Array(list.length).fill(FAR_FADE_STEPS)
+    const leafRing = new Uint8Array(list.length)
+    const leafOrder = new Uint32Array(list.length)
     const variation = new Float32Array(list.length * 2)
     const leafNearVariation = new THREE.InstancedBufferAttribute(new Float32Array(list.length * 2), 2)
     const leafFarVariation = new THREE.InstancedBufferAttribute(new Float32Array(list.length * 2), 2)
@@ -536,6 +616,8 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
       leafLevel,
       leafInView,
       leafFade,
+      leafRing,
+      leafOrder,
       canopySphere,
       variation,
       leafNearVariation,
@@ -566,7 +648,14 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
       let nearCount = 0
       let farCount = 0
       let distantCount = 0
-      for (let i = 0; i < batch.positions.length; i++) {
+      // Counting sort by distance ring: nearest trees first in every bucket.
+      const total = batch.positions.length
+      ringStart.fill(0)
+      for (let i = 0; i < total; i++) ringStart[batch.leafRing[i] + 1]++
+      for (let r = 0; r < SORT_RINGS; r++) ringStart[r + 1] += ringStart[r]
+      for (let i = 0; i < total; i++) batch.leafOrder[ringStart[batch.leafRing[i]]++] = i
+      for (let k = 0; k < total; k++) {
+        const i = batch.leafOrder[k]
         if (!batch.leafInView[i]) continue
         const vx = batch.variation[i * 2]
         const vy = batch.variation[i * 2 + 1]
@@ -602,6 +691,8 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     }
   }
 
+  const ringStart = new Uint32Array(SORT_RINGS + 1)
+  const lastSortCamera = new THREE.Vector3(Number.POSITIVE_INFINITY, 0, 0)
   const fadeMatrix = new THREE.Matrix4()
   const fadeScale = new THREE.Vector3()
   let leafNearDistance = LEAF_NEAR_DISTANCE
@@ -639,12 +730,17 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     const distantLo = leafDistantDistance - LEAF_DISTANT_HYSTERESIS
     const fadeStart = leafFarEnd - FAR_FADE_WIDTH
     let changed = force
+    if (cam.distanceToSquared(lastSortCamera) > SORT_MOVE_DISTANCE * SORT_MOVE_DISTANCE) {
+      lastSortCamera.copy(cam)
+      changed = true
+    }
 
     for (const batch of batches) {
       for (let i = 0; i < batch.positions.length; i++) {
         canopyWorld.copy(batch.canopySphere).applyMatrix4(batch.nearMatrices[i])
         canopyWorld.radius *= CULL_RADIUS_MARGIN
         const d = batch.positions[i].distanceTo(cam)
+        batch.leafRing[i] = Math.min(SORT_RINGS - 1, (d / SORT_RING_WIDTH) | 0)
         const inView = d < leafFarEnd && sphereInSidePlanes(canopyWorld) ? 1 : 0
         if (inView !== batch.leafInView[i]) {
           batch.leafInView[i] = inView

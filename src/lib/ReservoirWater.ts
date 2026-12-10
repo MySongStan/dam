@@ -76,6 +76,12 @@ export interface ReservoirWaterOptions {
    */
   skyCover?: (direction: unknown) => unknown
   renderOrder?: number
+  /**
+   * The renderer uses a reversed depth buffer. Its depth is 32-bit float, and
+   * the copy of it the water reads must have the same format or the copy is
+   * skipped and the water reads "far" everywhere.
+   */
+  reversedDepth?: boolean
 }
 
 export interface ReservoirWaterParams {
@@ -538,7 +544,12 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   }
 
   // The scene without the water, which is drawn after everything solid.
-  const sceneDepth: ShaderNode = viewportDepthTexture()
+  const sceneDepthTexture = new THREE.DepthTexture(1, 1)
+  if (options.reversedDepth) sceneDepthTexture.type = THREE.FloatType
+  // The third argument (own depth texture) exists at runtime; the typings stop at two.
+  const sceneDepth: ShaderNode = (
+    viewportDepthTexture as unknown as (uv: unknown, level: null, depth: THREE.DepthTexture) => ShaderNode
+  )(screenUV, null, sceneDepthTexture)
   /** View-space z of the scene (perspective or logarithmic depth buffer). */
   const depthSampleToViewZ = Fn(([depth]: [ShaderNode], builder: { renderer: { logarithmicDepthBuffer?: boolean } }) => {
     if (builder.renderer.logarithmicDepthBuffer === true) {
@@ -888,6 +899,7 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
       material.dispose()
       flowMaterial.dispose()
       uvMaterial.dispose()
+      sceneDepthTexture.dispose()
     }
   }
   return handle

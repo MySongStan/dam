@@ -36,9 +36,11 @@ export function allowMeshletsWithLogarithmicDepth() {
     originalBegin.call(this, camera, renderContext)
 
     const renderer = this.renderer
-    if (renderer.logarithmicDepthBuffer !== true) return
+    // Stock meshlets also switch themselves off under a reversed depth buffer.
+    // Cluster LOD and frustum culling are depth-convention independent; only the
+    // HZB occlusion test is not, so the pipeline must be created with it off.
+    if (renderer.logarithmicDepthBuffer !== true && renderer.reversedDepthBuffer !== true) return
     if (this._ready !== true || renderer.backend.isWebGPUBackend !== true) return
-    if (renderer.reversedDepthBuffer === true) return
     if (renderer.localClippingEnabled === true) return
     if (renderer.clippingPlanes !== undefined && renderer.clippingPlanes.length > 0) return
 

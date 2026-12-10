@@ -15,7 +15,8 @@ import { AtmosphereContext, AtmosphereLight, AtmosphereLightNode, aerialPerspect
 import { Ellipsoid, Geodetic, radians } from '@takram/three-geospatial'
 import { lensFlare, type LensFlareNode } from '@takram/three-geospatial/webgpu'
 import BloomNode, { bloom } from 'three/addons/tsl/display/BloomNode.js'
-import { add, cameraPosition, color, context, Fn, materialColor, mrt, output, pass, vec4 } from 'three/tsl'
+import { add, cameraPosition, color, context, Fn, materialColor, mrt, output, pass, renderOutput, vec4 } from 'three/tsl'
+import { fxaa } from 'three/addons/tsl/display/FXAANode.js'
 import * as TSL from 'three/tsl'
 import { createReservoirWater, type ReservoirWaterHandle } from '../lib/ReservoirWater'
 import { SunGlareNode } from '../lib/SunGlareNode'
@@ -305,6 +306,14 @@ function applyLensFlareStrength(strength: number) {
   lensFlareNode.glareNode.intensity.value = feature
 }
 
+/**
+ * Anti-aliasing. MSAA is off by default: the forest is nearly all triangle
+ * edges, so 4x MSAA shaded leaf pixels several times over (it more than doubled
+ * the frame) while doing nothing for the alpha-tested leaf cut-outs. FXAA in
+ * post smooths both. `?aa=msaa` (dev only) restores MSAA for comparison.
+ */
+let useMsaa = false
+
 function rebuildPipelineOutput() {
   if (!renderPipeline || !scenePass || !colorGrade) return
   const hazed = aerialNode ?? scenePass
@@ -314,7 +323,16 @@ function rebuildPipelineOutput() {
   let color: unknown = base
   if (sceneBloom) color = add(color as never, sceneBloom as never)
   if (roadBloom) color = add(color as never, roadBloom as never)
-  renderPipeline.outputNode = colorGrade.apply(color as never)
+  const graded = colorGrade.apply(color as never)
+  if (useMsaa) {
+    renderPipeline.outputColorTransform = true
+    renderPipeline.outputNode = graded
+  } else {
+    // FXAA works on display-referred colour, so tone mapping and the output
+    // colour space are applied here instead of by the pipeline.
+    renderPipeline.outputColorTransform = false
+    renderPipeline.outputNode = fxaa(renderOutput(graded))
+  }
   renderPipeline.needsUpdate = true
 }
 
@@ -595,11 +613,11 @@ function setModelShadowFlags(root: THREE.Object3D, url: string) {
       // over the whole valley. Keep it receiving, but not casting.
       mesh.castShadow = !isBackgroundTerrain
       mesh.receiveShadow = true
-      // Roads and dam parts sit on the terrain; the background tile overlaps
-      // the detailed tiles. Offset them so they stop fighting for one depth
-      // sample once the camera is far enough that a step is metres thick.
-      if (isBackgroundTerrain) applyPolygonOffset(mesh.material, 2, 2)
-      else if (isRoad || isSiteOverlay) applyPolygonOffset(mesh.material, -2, -2)
+      // Roads and dam parts sit on the terrain: pull them toward the camera so
+      // they do not fight it for one depth sample. The background tile is left
+      // alone: pushing it back lets corners of the detailed tiles poke through
+      // slopes it used to cover.
+      if (isRoad || isSiteOverlay) applyPolygonOffset(mesh.material, -2, -2)
     }
   })
 }
@@ -1773,9 +1791,13 @@ function ensureMeshletPipeline() {
   // HZB occlusion assumes perspective depth; disable when log-depth is on.
   meshletPipeline = new MeshletDrawingPipeline({
     lodThreshold: 1.25,
-    occlusionCulling: renderer.logarithmicDepthBuffer !== true,
+    // The meshlet HZB test assumes a standard depth buffer (see meshletLogDepthCompat).
+    occlusionCulling:
+      renderer.logarithmicDepthBuffer !== true && renderer.reversedDepthBuffer !== true,
     depthPrepass: true,
-    minScreenRadius: 1,
+    // Skip trunks whose whole tree is under ~6 px in radius (past about 2.5 km):
+    // they are sub-pixel there and only sparkle.
+    minScreenRadius: 6,
     coarseScreenRadius: 8
   })
   // Only tree bark is meshlet-eligible — terrain/leaves must stay on the
@@ -2694,7 +2716,8 @@ async function loadAllModels() {
         source: model,
         rippleMaps: [waterNormalMap0, waterNormalMap1],
         skyCover: cloudMirror.sample,
-        renderOrder: WATER_RENDER_ORDER
+        renderOrder: WATER_RENDER_ORDER,
+        reversedDepth: renderer?.reversedDepthBuffer === true
       })
       snapshotModelMaterials(model, url, modelNameFromUrl(url))
       bindCloudMirrorToWater()
@@ -2870,9 +2893,17 @@ async function initScene() {
   }
 
   try {
+    // Reversed depth (32-bit float, about 1-2 mm at 10-20 km) instead of a
+    // logarithmic buffer: log depth writes fragment depth in every material,
+    // which switches off early depth rejection, so hidden terrain and leaf
+    // layers were fully shaded. Dev-only overrides: ?aa=msaa, ?depth=log|linear.
+    const devQuery = import.meta.env.DEV ? new URLSearchParams(window.location.search) : null
+    const depthMode = devQuery?.get('depth') ?? 'reversed'
+    useMsaa = devQuery?.get('aa') === 'msaa'
     renderer = new THREE.WebGPURenderer({
-      antialias: true,
-      logarithmicDepthBuffer: true
+      antialias: useMsaa,
+      logarithmicDepthBuffer: depthMode === 'log',
+      reversedDepthBuffer: depthMode === 'reversed'
     })
     await renderer.init() // WebGPU 必须先异步初始化后才能渲染
 
@@ -2961,6 +2992,7 @@ async function initScene() {
         get fog() { return heightFog },
         get dx() { return dxTerrainGrade },
         get trees() { return treeScatter },
+        get cloud() { return volumeCloud },
         THREE,
         TSL,
         LEAF_SHEEN,
