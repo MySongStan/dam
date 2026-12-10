@@ -4,6 +4,7 @@ import {
   Fn,
   attribute,
   cameraPosition,
+  normalViewGeometry,
   float,
   length,
   mix,
@@ -256,7 +257,12 @@ function makeBarkMaterial(source: THREE.Material): THREE.MeshStandardNodeMateria
 function makeLeafMaterial(
   source: THREE.Material,
   leafLift: THREE.Color,
-  opts: { wind: boolean; name: string; evergreen: boolean }
+  opts: {
+    wind: boolean
+    name: string
+    evergreen: boolean
+    crown: { minY: number; height: number; radius: number }
+  }
 ): { material: THREE.MeshLambertNodeMaterial; uniforms: LeafUniforms } {
   const src = (
     Array.isArray(source) ? source[0] : source
@@ -304,8 +310,12 @@ function makeLeafMaterial(
     leafTint: new THREE.Color(0xffffff),
     meanLuminance: readLeafMeanLuminance(src),
     variation: attribute<'vec2'>(TREE_VARIATION_ATTRIBUTE, 'vec2'),
-    sheen: true
+    sheen: true,
+    crown: opts.crown
   })
+  // Crown-centred normals are baked into the geometry (bakeCrownNormals); the
+  // default would flip them on back faces of the double-sided cards.
+  material.normalNode = normalViewGeometry
 
   const uniforms: LeafUniforms = {
     uTime,
@@ -369,6 +379,36 @@ function trimLeafCards(geometry: THREE.BufferGeometry, span: [number, number] | 
   uvAttr.needsUpdate = true
   geometry.computeBoundingBox()
   geometry.computeBoundingSphere()
+}
+
+/** Vertical squash of the crown-centred normals: pines are tall, so less of the normal points up or down. */
+const CROWN_NORMAL_Y_SQUASH = 0.55
+/** Share of the original card normal kept, so a crown does not shade as a smooth ball. */
+const CROWN_NORMAL_CARD_SHARE = 0.25
+
+/**
+ * Replace the per-card normals with normals pointing away from the crown
+ * centre. Cards face every way (and are double sided), so their own normals
+ * light a crown as random speckle; crown-centred normals give it a lit side
+ * and a shaded side like one volume. The material must then use the geometry
+ * normal without the back-face flip (see makeLeafMaterial).
+ */
+function bakeCrownNormals(geometry: THREE.BufferGeometry, centre: THREE.Vector3) {
+  const position = geometry.getAttribute('position') as THREE.BufferAttribute
+  const normal = geometry.getAttribute('normal') as THREE.BufferAttribute
+  const out = new THREE.Vector3()
+  const card = new THREE.Vector3()
+  for (let i = 0; i < position.count; i++) {
+    out.fromBufferAttribute(position, i).sub(centre)
+    out.y *= CROWN_NORMAL_Y_SQUASH
+    if (out.lengthSq() < 1e-8) out.set(0, 1, 0)
+    out.normalize()
+    card.fromBufferAttribute(normal, i)
+    if (card.dot(out) < 0) card.negate()
+    out.lerp(card, CROWN_NORMAL_CARD_SHARE).normalize()
+    normal.setXYZ(i, out.x, out.y, out.z)
+  }
+  normal.needsUpdate = true
 }
 
 function ensureNormalAttribute(geometry: THREE.BufferGeometry) {
@@ -483,16 +523,33 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     trimLeafCards(leafFarGeometry.leaves, opaqueSpan)
     trimLeafCards(leafDistantGeometry.leaves, opaqueSpan)
 
+    // One crown description per species, from the near cards, so every level
+    // shades the same and switching level does not change the lighting.
+    const crownBox = leafNearGeometry.leaves.boundingBox!.clone()
+    const crownSize = crownBox.getSize(new THREE.Vector3())
+    const crownCentre = crownBox.getCenter(new THREE.Vector3())
+    crownCentre.y = crownBox.min.y + crownSize.y * 0.4
+    const crown = {
+      minY: crownBox.min.y,
+      height: crownSize.y,
+      radius: Math.max(crownSize.x, crownSize.z) * 0.5
+    }
+    bakeCrownNormals(leafNearGeometry.leaves, crownCentre)
+    bakeCrownNormals(leafFarGeometry.leaves, crownCentre)
+    bakeCrownNormals(leafDistantGeometry.leaves, crownCentre)
+
     const barkMaterial = makeBarkMaterial(host.branchesMesh.material as THREE.Material)
     const nearLeaf = makeLeafMaterial(host.leavesMesh.material as THREE.Material, def.leafLift, {
       wind: true,
       name: 'meshlet-leaves-near',
-      evergreen
+      evergreen,
+      crown
     })
     const farLeaf = makeLeafMaterial(host.leavesMesh.material as THREE.Material, def.leafLift, {
       wind: false,
       name: 'meshlet-leaves-far',
-      evergreen
+      evergreen,
+      crown
     })
 
     const barkBase = barkMaterial.color.clone()

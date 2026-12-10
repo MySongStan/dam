@@ -11,6 +11,10 @@ import {
   Fn,
   attribute,
   clamp,
+  length,
+  max,
+  positionGeometry,
+  varying,
   color,
   dot,
   float,
@@ -94,6 +98,12 @@ export interface SeasonLeafOptions {
   variation?: ReturnType<typeof attribute<'vec2'>>
   /** Add the sky sheen (for materials without a specular term, e.g. Lambert). */
   sheen?: boolean
+  /**
+   * Leaf extent in model space. When given, each crown is shaded as a volume:
+   * darker low down and inside, lighter and slightly warmer at the top.
+   * Evaluated per vertex.
+   */
+  crown?: { minY: number; height: number; radius: number }
 }
 
 type LeafNodeMaterial = THREE.MeshStandardNodeMaterial | THREE.MeshLambertNodeMaterial
@@ -160,6 +170,23 @@ export function applySeasonLeafColor(
   const leafTint = uniform(tint)
   const seasonalOn = options.seasonal !== false
 
+  // Crown volume: occlusion grows toward the trunk and the lowest branches; the
+  // sunlit top is a little warmer, the shaded skirt a little cooler.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- TSL node unions (varying / const) have no common typed form
+  type LooseNode = any
+  let crownOcclusion: LooseNode = null
+  let crownShade: LooseNode = float(1)
+  if (options.crown) {
+    const { minY, height, radius } = options.crown
+    const h = positionGeometry.y.sub(minY).div(Math.max(height, 1e-3)).saturate()
+    const r = length(positionGeometry.xz).div(Math.max(radius, 1e-3)).saturate()
+    const occlusion = mix(float(0.5), float(1), smoothstep(0, 0.8, h)).mul(
+      mix(float(0.7), float(1), max(r, h))
+    )
+    crownOcclusion = varying(occlusion)
+    crownShade = varying(mix(vec3(0.92, 0.97, 1.04), vec3(1.05, 1.03, 0.93), h).mul(occlusion))
+  }
+
   const leafColor = Fn(() => {
     // materialColor = material.color × map (incl. alpha) — same as ez-tree stock.
     const base = materialColor
@@ -168,7 +195,7 @@ export function applySeasonLeafColor(
     // Texture luminance keeps the needle / leaf structure, but a narrow, softened
     // range stops individual cards from sparkling into high-frequency noise.
     const rawDetail = clamp(luma.div(meanLuminance), 0.6, 1.45)
-    const detail = mix(float(1), rawDetail, 0.7)
+    const detail = mix(float(1), rawDetail, 0.5)
 
     // ~per-tree variation (trees are ~9 m apart) and stand-level patches.
     let perTree, stand
@@ -193,6 +220,8 @@ export function applySeasonLeafColor(
     const conifer = mix(deep, mid, perTree).toVar()
     conifer.assign(mix(conifer, olive, smoothstep(0.45, 0.95, stand).mul(0.55)))
     conifer.assign(mix(conifer, blueGreen, smoothstep(0.55, 0.9, perTree2).mul(0.6)))
+    // Value spread between neighbours, so a stand is not one flat tone.
+    conifer.mulAssign(mix(float(0.8), float(1.16), perTree2))
     const ezNeedle = mix(seasonUniforms.uEvergreenColorA, seasonUniforms.uEvergreenColorB, blend)
     const ezNeedleLuma = dot(ezNeedle, lumaWeights).max(0.001)
     const coniferLuma = dot(conifer, lumaWeights)
@@ -209,7 +238,7 @@ export function applySeasonLeafColor(
     const turned = smoothstep(0.62, 0.9, perTree)
     const broadleaf = mix(summerOlive, tamedLeaf, turned)
 
-    const seasonal = mix(broadleaf, needle, evergreen).mul(detail).mul(leafTint)
+    const seasonal = mix(broadleaf, needle, evergreen).mul(detail).mul(leafTint).mul(crownShade)
     // The curated palette carries most of the colour; the (lifted) map albedo
     // only keeps a trace so the baked texture hue cannot take over.
     const amount = seasonalOn
@@ -226,7 +255,9 @@ export function applySeasonLeafColor(
     const forward = saturate(view.dot(leafBacklightDirection))
     const sss = pow(forward, 4).mul(0.35).add(pow(forward, 16).mul(0.4))
     const lit = leafColor.rgb.mul(leafBacklightRadiance.mul(sss).add(leafSkyFill))
-    return options.sheen ? lit.add(leafSkySheen) : lit
+    if (!options.sheen) return lit
+    const sheen: LooseNode = crownOcclusion ? leafSkySheen.mul(crownOcclusion) : leafSkySheen
+    return lit.add(sheen)
   })()
 
   const seasonData: SeasonLeafUserData = {

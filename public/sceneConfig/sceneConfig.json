@@ -30,7 +30,7 @@
     "flightDuration": 4.8
   },
   "atmosphere": {
-    "timeOfDay": 16,
+    "timeOfDay": 17,
     "dayOfYear": 317,
     "sunGlare": 1,
     "backlight": 1
@@ -39,7 +39,7 @@
     "sunIntensity": 1.0,
     "directSun": true,
     "castShadow": true,
-    "environmentIntensity": 1.0,
+    "environmentIntensity": 1.4,
     "exposure": 4.0
   },
   "lensFlare": {
