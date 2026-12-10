@@ -65,6 +65,8 @@ export interface SceneConfig {
     color?: string
     flowSpeed?: number
     showFlow?: boolean
+    speedByWidth?: boolean
+    colorByWidth?: boolean
     showUv?: boolean
     rippleStrength?: number
     rippleScale?: number

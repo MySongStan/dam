@@ -33,7 +33,6 @@ import {
   positionWorld,
   pow,
   reflect,
-  select,
   smoothstep,
   texture,
   transformDirection,
@@ -97,6 +96,13 @@ export interface ReservoirWaterHandle {
   /** Whether the flow-direction arrows on the surface are drawn. */
   showFlow: boolean
   /**
+   * When on, a narrower section runs faster. The direction stays downstream.
+   * Off keeps the slider speed everywhere.
+   */
+  speedByWidth: boolean
+  /** When on, a narrower section is a lighter colour. Off keeps the water colour. */
+  colorByWidth: boolean
+  /**
    * Whether the stream-coordinate UV debug overlay is drawn. The rebuilt water
    * has no artist UV; ripples use `stream` in metres (across, along).
    */
@@ -132,18 +138,24 @@ const GUST_ROUGH = 1.25
 const GUST_SIZE = 140
 const GUST_SPEED = 0.4
 
-/** Spacing of the flow arrows along the channel, in meters. */
-const FLOW_ARROW_SPACING = 55
-/** Length of one chevron along the channel, in meters. */
-const FLOW_ARROW_LENGTH = 16
-/** Half-width of a chevron at its open (upstream) end, in meters. */
-const FLOW_ARROW_HALF_WIDTH = 7
-/** Stroke thickness of a chevron, in meters. */
-const FLOW_ARROW_STROKE = 1.6
-/** Arrows stay this many meters clear of the banks. */
-const FLOW_ARROW_BANK = 6
+/** Distance between arrow rows along the channel, in meters. */
+const FLOW_ARROW_ALONG = 8
+/** Distance between arrows across the channel, in meters. */
+const FLOW_ARROW_ACROSS = 7
+/** Length of one arrow, tail to tip, in meters. */
+const FLOW_ARROW_LENGTH = 3.2
+/** Length of the triangular head, in meters. */
+const FLOW_ARROW_HEAD = 1.45
+/** Half-width of the head at its base, in meters. */
+const FLOW_ARROW_HEAD_HALF = 1.05
+/** Half-width of the shaft, in meters. */
+const FLOW_ARROW_SHAFT_HALF = 0.26
+/** Softens the outline by about this many meters. */
+const FLOW_ARROW_AA = 0.22
+/** Arrows fade out inside this many meters of a bank. */
+const FLOW_ARROW_BANK = 2.2
 /** How opaque the arrows are when shown. */
-const FLOW_ARROW_OPACITY = 0.85
+const FLOW_ARROW_OPACITY = 0.92
 /** Checker size for the stream-UV debug overlay, in metres. */
 const UV_DEBUG_TILE = 20
 
@@ -230,6 +242,37 @@ class WaterMaterial extends THREE.MeshPhysicalNodeMaterial {
 interface CrossSection {
   left: THREE.Vector3
   right: THREE.Vector3
+}
+
+/**
+ * Spread each section's width over about 200 m, twice, so a pinch becomes a
+ * long ramp instead of a step in colour and speed.
+ */
+function smoothChannelWidths(widths: number[]): number[] {
+  const radius = 12
+  let current = widths.slice()
+  for (let pass = 0; pass < 2; pass += 1) {
+    const next = current.slice()
+    for (let i = 0; i < current.length; i += 1) {
+      let sum = 0
+      let weight = 0
+      for (let k = -radius; k <= radius; k += 1) {
+        const sample = current[Math.min(current.length - 1, Math.max(0, i + k))]
+        const influence = radius + 1 - Math.abs(k)
+        sum += sample * influence
+        weight += influence
+      }
+      next[i] = sum / weight
+    }
+    current = next
+  }
+  return current
+}
+
+function percentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 1
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.round(p * (sorted.length - 1))))
+  return sorted[index]
 }
 
 /**
@@ -329,14 +372,22 @@ function buildStreamGeometry(sections: CrossSection[]): THREE.BufferGeometry {
   const streams = new Float32Array(vertexCount * 2)
   const flowDirs = new Float32Array(vertexCount * 3)
   const banks = new Float32Array(vertexCount)
+  const channelWidths = new Float32Array(vertexCount)
+  const flowTravels = new Float32Array(vertexCount)
+  const widths = smoothChannelWidths(lefts.map((left, i) => Math.max(left.distanceTo(rights[i]), 1)))
   /** Conventional UV: x = bank-to-bank 0..1, y = downstream 0..1. */
   const uvs = new Float32Array(vertexCount * 2)
 
   const point = new THREE.Vector3()
   let along = 0
+  let travel = 0
   for (let i = 0; i <= lastRow; i++) {
-    if (i > 0) along += centers[i].distanceTo(centers[i - 1])
-    const width = lefts[i].distanceTo(rights[i])
+    if (i > 0) {
+      const step = centers[i].distanceTo(centers[i - 1])
+      along += step
+      travel += ((widths[i - 1] + widths[i]) * 0.5) * step
+    }
+    const width = widths[i]
     for (let j = 0; j <= COLUMNS; j++) {
       const fraction = j / COLUMNS
       const vertex = i * (COLUMNS + 1) + j
@@ -345,6 +396,8 @@ function buildStreamGeometry(sections: CrossSection[]): THREE.BufferGeometry {
       streams.set([side * (fraction - 0.5) * width, along], vertex * 2)
       flowDirs.set([flows[i].x, 0, flows[i].z], vertex * 3)
       banks[vertex] = (0.5 - Math.abs(fraction - 0.5)) * width
+      channelWidths[vertex] = width
+      flowTravels[vertex] = travel
       // y filled after the total length is known.
       uvs.set([fraction, along], vertex * 2)
     }
@@ -371,6 +424,8 @@ function buildStreamGeometry(sections: CrossSection[]): THREE.BufferGeometry {
   geometry.setAttribute('stream', new THREE.BufferAttribute(streams, 2))
   geometry.setAttribute('flowDir', new THREE.BufferAttribute(flowDirs, 3))
   geometry.setAttribute('bank', new THREE.BufferAttribute(banks, 1))
+  geometry.setAttribute('channelWidth', new THREE.BufferAttribute(channelWidths, 1))
+  geometry.setAttribute('flowTravel', new THREE.BufferAttribute(flowTravels, 1))
   geometry.setIndex(indices)
   geometry.computeVertexNormals()
   geometry.computeBoundingBox()
@@ -399,12 +454,8 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   const clarity = uniform(0.8)
   const layers = RIPPLE_LAYERS.map((layer) => ({
     ...layer,
-    radians: THREE.MathUtils.degToRad(layer.angle),
-    /** How far the layer has been carried, in repeats of its own map. */
-    offset: uniform(new THREE.Vector2())
+    radians: THREE.MathUtils.degToRad(layer.angle)
   }))
-  /** How far the gust patches have drifted down the channel, in meters. */
-  const gustDrift = uniform(0)
 
   const material = new WaterMaterial()
   material.transparent = true
@@ -422,16 +473,35 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     return vec2(vector.x.mul(cos).sub(vector.y.mul(sin)), vector.x.mul(sin).add(vector.y.mul(cos)))
   }
 
+  /**
+   * Metres a crest has been carried at the slider speed. With speed-by-width,
+   * the along coordinate is the width integral, whose slope stays positive, so
+   * the current keeps pointing downstream and only its speed changes.
+   */
+  const widthRef = uniform(1)
+  const flowTime = uniform(0)
+  /** 0: one speed. 1: narrower runs faster, still downstream. */
+  const speedByWidth = uniform(0)
+  /** 0: the water colour. 1: lighter where the strip is narrower. */
+  const colorByWidth = uniform(0)
+  const alongAt = (speedScale: number) => {
+    const carried = attribute('flowTravel', 'float').div(max(widthRef, float(1)))
+    const along = mix(stream.y, carried, speedByWidth)
+    return along.sub(flowTime.mul(speedScale))
+  }
+
   /** Slope of the ripples, as x across and y along the channel. */
   const rippleSlope = (): ShaderNode => {
     let slope: ShaderNode = vec2(0)
     for (const layer of layers) {
-      const uv = turn(stream, layer.radians).div(rippleScale.mul(layer.tile)).sub(layer.offset)
+      const moving = vec2(stream.x, alongAt(layer.speed))
+      const uv = turn(moving, layer.radians).div(rippleScale.mul(layer.tile))
       const tilt = texture(rippleMaps[layer.map], uv).xy.mul(2).sub(1)
       // The map tilts along its own axes: turn that back to the channel's.
       slope = slope.add(turn(tilt, -layer.radians).mul(layer.weight))
     }
-    const patch = mx_noise_float(vec3(stream.sub(vec2(0, gustDrift)).div(GUST_SIZE), 0))
+    const gust = vec2(stream.x, alongAt(GUST_SPEED)).div(GUST_SIZE)
+    const patch = mx_noise_float(vec3(gust, 0))
     return slope.mul(mix(GUST_CALM, GUST_ROUGH, smoothstep(-0.5, 0.5, patch)))
   }
 
@@ -455,12 +525,23 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   /** 1 on the river bed, 0 where the strip hangs past the terrain. */
   const overBed = (): ShaderNode => smoothstep(BED_CLIP_FAR, BED_CLIP_NEAR, waterPath())
 
-  material.colorNode = color
+  // Same discharge through the strip: a narrower section runs faster.
+  // The ramp ends are filled from the mesh once the strips are built, far
+  // enough apart that the blend stays a gradient along the channel.
+  const widthSlow = uniform(1)
+  const widthFast = uniform(1)
+  const fastness = () =>
+    float(1).sub(smoothstep(widthFast, widthSlow, attribute('channelWidth', 'float')))
+  const fastColor = mix(color, vec3(0.16, 0.5, 0.44), 0.88)
+  const variedColor = mix(color.mul(0.55), fastColor, fastness())
+  material.colorNode = mix(color, variedColor, colorByWidth)
 
   // Water lies level whatever the strip under it does, so the ripples tilt
   // straight up rather than the normal of the mesh.
   material.normalNode = Fn(() => {
-    const slope = rippleSlope().mul(rippleStrength)
+    const slope = rippleSlope()
+      .mul(rippleStrength)
+      .mul(mix(float(1), mix(0.75, 1.45, fastness()), colorByWidth))
     const along: ShaderNode = normalize(flowWorld)
     const across = vec3(along.z.negate(), 0, along.x)
     const normalWorld = normalize(vec3(0, 1, 0).add(across.mul(slope.x)).add(along.mul(slope.y)))
@@ -547,8 +628,9 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
       return mix(above, viewportSharedTexture(uv).level(float(0)).rgb, weight)
     })()
 
-  // Chevrons drawn on top of the water, pointing and scrolling downstream.
-  const flowScroll = uniform(0)
+  // Small filled arrows tiled over the surface, pointing and scrolling downstream.
+  // Odd rows sit half a column over, so the field reads as a pack of marks
+  // rather than one repeating stripe down the middle.
   const flowMaterial = new THREE.NodeMaterial()
   flowMaterial.transparent = true
   flowMaterial.depthWrite = false
@@ -558,23 +640,33 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   flowMaterial.polygonOffset = true
   flowMaterial.polygonOffsetFactor = -2
   flowMaterial.polygonOffsetUnits = -2
-  flowMaterial.colorNode = vec3(0.45, 0.95, 1)
+  flowMaterial.colorNode = mix(
+    vec3(0.55, 0.98, 1),
+    mix(vec3(0.07, 0.26, 0.3), vec3(0.78, 1, 1), fastness()),
+    colorByWidth
+  )
   flowMaterial.opacityNode = Fn(() => {
-    // One arrow per spacing: tip at the downstream end of the cell, open end
-    // upstream, so the chevron points the way the water runs.
-    const cell = fract(stream.y.sub(flowScroll).div(FLOW_ARROW_SPACING))
-    const pastTip = float(1).sub(cell).mul(FLOW_ARROW_SPACING)
-    const halfWidth = pastTip.div(FLOW_ARROW_LENGTH).mul(FLOW_ARROW_HALF_WIDTH)
-    const fromEdge = abs(abs(stream.x).sub(halfWidth))
-    const onStroke = select(
-      pastTip
-        .lessThan(FLOW_ARROW_LENGTH)
-        .and(fromEdge.lessThan(FLOW_ARROW_STROKE * 0.5))
-        .and(bank.greaterThan(FLOW_ARROW_BANK)),
-      float(FLOW_ARROW_OPACITY),
-      float(0)
+    const along = alongAt(1)
+    const row = floor(along.div(FLOW_ARROW_ALONG))
+    const stagger = mod(row, 2).mul(FLOW_ARROW_ACROSS * 0.5)
+    const lx = fract(stream.x.add(stagger).div(FLOW_ARROW_ACROSS))
+      .mul(FLOW_ARROW_ACROSS)
+      .sub(FLOW_ARROW_ACROSS * 0.5)
+    const ly = fract(along.div(FLOW_ARROW_ALONG)).mul(FLOW_ARROW_ALONG)
+    const ay = ly.sub((FLOW_ARROW_ALONG - FLOW_ARROW_LENGTH) * 0.5)
+    const shaftEnd = FLOW_ARROW_LENGTH - FLOW_ARROW_HEAD
+    const shaftDist = max(
+      max(ay.mul(-1), ay.sub(shaftEnd)),
+      abs(lx).sub(FLOW_ARROW_SHAFT_HALF)
     )
-    return onStroke
+    const headT = ay.sub(shaftEnd).div(FLOW_ARROW_HEAD)
+    const headHalf = float(FLOW_ARROW_HEAD_HALF).mul(float(1).sub(headT))
+    const headDist = max(max(headT.mul(-1), headT.sub(1)), abs(lx).sub(headHalf))
+    const dist = min(shaftDist, headDist)
+    const ink = float(1).sub(smoothstep(float(-FLOW_ARROW_AA), float(FLOW_ARROW_AA), dist))
+    const clearOfBank = smoothstep(float(0), float(0.8), bank.sub(FLOW_ARROW_BANK))
+    const strength = mix(float(1), mix(0.45, 1, fastness()), colorByWidth)
+    return ink.mul(clearOfBank).mul(strength).mul(FLOW_ARROW_OPACITY)
   })()
 
   // Stream coordinates as a UV checker: red = across, green = along (metres).
@@ -648,10 +740,43 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     uvMeshes.push(uvMesh)
   }
 
+  const widthSamples: number[] = []
+  for (const mesh of meshes) {
+    const attr = mesh.geometry.getAttribute('channelWidth')
+    if (!attr) continue
+    for (let i = 0; i < attr.count; i += COLUMNS + 1) widthSamples.push(attr.getX(i))
+  }
+  widthSamples.sort((a, b) => a - b)
+  const midWidth = Math.max(percentile(widthSamples, 0.5), 1)
+  let slowWidth = percentile(widthSamples, 0.92)
+  let fastWidth = percentile(widthSamples, 0.08)
+  if (!(slowWidth > fastWidth * 1.12)) {
+    slowWidth = midWidth * 1.45
+    fastWidth = midWidth * 0.62
+  }
+  widthSlow.value = slowWidth
+  widthFast.value = fastWidth
+  widthRef.value = midWidth
+  console.info(
+    `河道面宽 ${fastWidth.toFixed(0)}–${slowWidth.toFixed(0)} m 渐变到快–慢，基准 ${midWidth.toFixed(0)} m（${widthSamples.length} 个断面）`
+  )
+
   const handle: ReservoirWaterHandle = {
     meshes,
     params: { color, rippleStrength, rippleScale, clarity },
     flowSpeed: 1.2,
+    get speedByWidth() {
+      return Number(speedByWidth.value) > 0.5
+    },
+    set speedByWidth(value: boolean) {
+      speedByWidth.value = value ? 1 : 0
+    },
+    get colorByWidth() {
+      return Number(colorByWidth.value) > 0.5
+    },
+    set colorByWidth(value: boolean) {
+      colorByWidth.value = value ? 1 : 0
+    },
     get showFlow() {
       return flowMeshes[0]?.visible ?? false
     },
@@ -665,20 +790,7 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
       for (const mesh of uvMeshes) mesh.visible = value
     },
     update(deltaSeconds) {
-      const scale = Math.max(Number(rippleScale.value), 1e-3)
-      const carried = handle.flowSpeed * deltaSeconds
-      for (const layer of layers) {
-        // Down the channel, in the layer's own turned axes. Wrapped at one
-        // repeat, where the map looks the same.
-        const repeats = (carried * layer.speed) / (layer.tile * scale)
-        const offset = layer.offset.value as THREE.Vector2
-        offset.x = THREE.MathUtils.euclideanModulo(offset.x - Math.sin(layer.radians) * repeats, 1)
-        offset.y = THREE.MathUtils.euclideanModulo(offset.y + Math.cos(layer.radians) * repeats, 1)
-      }
-      gustDrift.value = Number(gustDrift.value) + carried * GUST_SPEED
-      // Same motion as the ripples: the arrows ride the current downstream.
-      flowScroll.value =
-        (Number(flowScroll.value) + carried) % FLOW_ARROW_SPACING
+      flowTime.value = Number(flowTime.value) + handle.flowSpeed * deltaSeconds
     },
     dispose() {
       for (const mesh of flowMeshes) mesh.removeFromParent()

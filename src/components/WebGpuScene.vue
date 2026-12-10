@@ -25,6 +25,7 @@ import { loadFoliagePoints, type FoliagePlacement } from '../lib/FoliagePoints'
 import { createTreeScatter, type TreeScatterHandle } from '../lib/TreeScatterLayer'
 import { createTreeMeshlet, type TreeMeshletHandle } from '../lib/TreeMeshletLayer'
 import { attachRoadHighlight, type RoadHighlightHandle } from '../lib/RoadHighlight'
+import { attachTowerLayerReveal, type TowerLayerHandle } from '../lib/TowerLayerReveal'
 import { isDaBaRoadMesh, isRoadAsphaltMaterial } from '../lib/RoadSurface'
 import {
   Season,
@@ -111,6 +112,9 @@ const pickedModelName = ref('')
 const pickedMeshName = ref('')
 const pickedMaterialName = ref('')
 const pickEnabled = ref(true)
+const towerLayerCount = ref(0)
+const towerShown = ref(0)
+const towerPlaying = ref(false)
 
 const statsFps = ref('0')
 const statsFrameMs = ref('0.0')
@@ -132,7 +136,7 @@ const ATMOSPHERE_YEAR = ATMOSPHERE_DATE.getFullYear()
 const SCENE_EXPOSURE = 5
 // Fog colour and emissive materials are fixed colours rather than lit surfaces.
 // They were tuned at exposure 0.6; this keeps their on-screen look.
-const UNLIT_COLOR_SCALE = 0.6 / SCENE_EXPOSURE
+const UNLIT_COLOR_SCALE = 0.8 / SCENE_EXPOSURE
 // Direct sunlight fades out between the horizon and one degree below it.
 const SUN_CUTOFF_SIN_ELEVATION = -Math.sin(THREE.MathUtils.degToRad(1))
 // The water is drawn after the solid scene, whose depth it reads, and before
@@ -221,6 +225,7 @@ let waterNormalMap1: THREE.Texture | null = null
 let reservoirWater: ReservoirWaterHandle | null = null
 let treeScatter: TreeScatterHandle | TreeMeshletHandle | null = null
 let roadHighlight: RoadHighlightHandle | null = null
+let towerReveal: TowerLayerHandle | null = null
 let meshletPipeline: MeshletDrawingPipeline | null = null
 let standardPipeline: THREE.StandardDrawingPipeline | null = null
 let cachedTreePlacements: FoliagePlacement[] | null = null
@@ -403,6 +408,148 @@ function applyPolygonOffset(
   }
 }
 
+/** Curb sheet SM_MS_LuYa covers the valley; leave its materials alone. */
+const ROAD_CURB_NAME = /LuYa|路牙|路沿|路缘/i
+
+const ROAD_SAMPLED_MAP_KEYS = [
+  'map',
+  'alphaMap',
+  'aoMap',
+  'anisotropyMap',
+  'bumpMap',
+  'clearcoatMap',
+  'clearcoatNormalMap',
+  'clearcoatRoughnessMap',
+  'displacementMap',
+  'emissiveMap',
+  'iridescenceMap',
+  'iridescenceThicknessMap',
+  'lightMap',
+  'metalnessMap',
+  'normalMap',
+  'roughnessMap',
+  'sheenColorMap',
+  'sheenRoughnessMap',
+  'specularColorMap',
+  'specularIntensityMap',
+  'specularMap',
+  'thicknessMap',
+  'transmissionMap'
+] as const
+
+function readRendererMaxAnisotropy(): number | null {
+  const current = renderer
+  if (!current || typeof current.getMaxAnisotropy !== 'function') return null
+  try {
+    const value = current.getMaxAnisotropy()
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 1) return null
+    return value
+  } catch {
+    return null
+  }
+}
+
+function isRoadCurbObject(object: THREE.Object3D, root: THREE.Object3D): boolean {
+  let current: THREE.Object3D | null = object
+  while (current && current !== root) {
+    if (ROAD_CURB_NAME.test(current.name)) return true
+    current = current.parent
+  }
+  return false
+}
+
+/**
+ * Anisotropic filtering on SM_DaoLu sampled maps.
+ * WebGPURenderer exposes this as renderer.getMaxAnisotropy() (r187 returns 16).
+ */
+function applyRoadTextureAnisotropy(root: THREE.Object3D) {
+  const anisotropy = readRendererMaxAnisotropy()
+  if (anisotropy == null) {
+    console.warn('道路贴图各向异性未设置：渲染器不可用或未提供上限')
+    return
+  }
+
+  const seen = new Set<THREE.Texture>()
+  const slots = new Map<string, number>()
+  root.traverse((object) => {
+    const mesh = object as THREE.Mesh
+    if (!(mesh as THREE.Mesh & { isMesh?: boolean }).isMesh) return
+    if (isRoadCurbObject(mesh, root)) return
+    const source = mesh.material
+    const materials = Array.isArray(source) ? source : source ? [source] : []
+    for (const material of materials) {
+      if (!material || ROAD_CURB_NAME.test(material.name ?? '')) continue
+      const record = material as unknown as Record<string, THREE.Texture | null | undefined>
+      for (const key of ROAD_SAMPLED_MAP_KEYS) {
+        const texture = record[key]
+        if (!texture || texture.isTexture !== true || seen.has(texture)) continue
+        seen.add(texture)
+        texture.anisotropy = anisotropy
+        texture.needsUpdate = true
+        slots.set(key, (slots.get(key) ?? 0) + 1)
+      }
+    }
+  })
+
+  const slotText =
+    [...slots.entries()].map(([key, count]) => `${key}×${count}`).join(', ') || '无贴图'
+  console.info(`道路贴图各向异性：${anisotropy}（${slotText}）`)
+}
+
+/**
+ * Dam crest markings. The GLB names this RoadMarkingDaBa; RoadMarkingDaba is
+ * the same material if a later export changes only that capital.
+ */
+const DAM_ROAD_MARKING_NAMES = new Set(['RoadMarkingDaBa', 'RoadMarkingDaba'])
+
+function applyDamRoadMarkingAnisotropy(root: THREE.Object3D) {
+  const anisotropy = readRendererMaxAnisotropy()
+  if (anisotropy == null) {
+    console.warn('大坝标线贴图各向异性未设置：渲染器不可用或未提供上限')
+    return
+  }
+
+  const seenTextures = new Set<THREE.Texture>()
+  const seenMaterials = new Set<THREE.Material>()
+  const readback: string[] = []
+  const matchedNames = new Set<string>()
+
+  root.traverse((object) => {
+    const mesh = object as THREE.Mesh
+    if (!(mesh as THREE.Mesh & { isMesh?: boolean }).isMesh) return
+    const source = mesh.material
+    const materials = Array.isArray(source) ? source : source ? [source] : []
+    for (const material of materials) {
+      if (!material || seenMaterials.has(material)) continue
+      const name = material.name ?? ''
+      if (!DAM_ROAD_MARKING_NAMES.has(name)) continue
+      seenMaterials.add(material)
+      matchedNames.add(name)
+      const record = material as unknown as Record<string, THREE.Texture | null | undefined>
+      for (const key of ROAD_SAMPLED_MAP_KEYS) {
+        const texture = record[key]
+        if (!texture || texture.isTexture !== true) continue
+        if (!seenTextures.has(texture)) {
+          seenTextures.add(texture)
+          texture.anisotropy = anisotropy
+          texture.needsUpdate = true
+        }
+        readback.push(`${key}=${texture.anisotropy}`)
+      }
+    }
+  })
+
+  if (matchedNames.size === 0) {
+    console.warn('未找到材质 RoadMarkingDaBa，未设置各向异性')
+    return
+  }
+
+  const slotText = readback.join(', ') || '无贴图'
+  console.info(
+    `大坝标线贴图各向异性：${[...matchedNames].join(', ')} = ${anisotropy}（${slotText}）`
+  )
+}
+
 function setModelShadowFlags(root: THREE.Object3D, url: string) {
   const isBackgroundTerrain = /SM_MS_WXYX/i.test(url)
   const isRoad = /SM_DaoLu/i.test(url)
@@ -549,6 +696,42 @@ function materialNameFromHit(mesh: THREE.Mesh, faceMaterialIndex?: number): stri
     return material[index]?.name || material[0]?.name || '(unnamed)'
   }
   return material?.name || '(unnamed)'
+}
+
+function syncTowerUi() {
+  towerLayerCount.value = towerReveal?.count ?? 0
+  towerShown.value = towerReveal?.shown ?? 0
+  towerPlaying.value = towerReveal?.playing ?? false
+}
+
+function playIntakeTower() {
+  if (!towerReveal) return false
+  towerReveal.play()
+  syncTowerUi()
+  return true
+}
+
+function showIntakeTower(count: number) {
+  if (!towerReveal) return false
+  towerReveal.show(count)
+  syncTowerUi()
+  return true
+}
+
+function installIntakeTowerApi() {
+  window.intakeTower = {
+    get count() {
+      return towerReveal?.count ?? 0
+    },
+    get shown() {
+      return towerReveal?.shown ?? 0
+    },
+    get playing() {
+      return towerReveal?.playing ?? false
+    },
+    play: playIntakeTower,
+    show: showIntakeTower
+  }
 }
 
 function clearPickedInfo() {
@@ -721,6 +904,8 @@ function buildCurrentSceneConfig(): SceneConfig {
           color: `#${(water.params.color.value as THREE.Color).getHexString()}`,
           flowSpeed: water.flowSpeed,
           showFlow: water.showFlow,
+          speedByWidth: water.speedByWidth,
+          colorByWidth: water.colorByWidth,
           showUv: water.showUv,
           rippleStrength: Number(water.params.rippleStrength.value),
           rippleScale: Number(water.params.rippleScale.value),
@@ -836,6 +1021,8 @@ function applySceneConfig(cfg: SceneConfig) {
     }
     if (typeof w.flowSpeed === 'number') reservoirWater.flowSpeed = w.flowSpeed
     if (typeof w.showFlow === 'boolean') reservoirWater.showFlow = w.showFlow
+    if (typeof w.speedByWidth === 'boolean') reservoirWater.speedByWidth = w.speedByWidth
+    if (typeof w.colorByWidth === 'boolean') reservoirWater.colorByWidth = w.colorByWidth
     if (typeof w.showUv === 'boolean') reservoirWater.showUv = w.showUv
     if (typeof w.rippleStrength === 'number') {
       reservoirWater.params.rippleStrength.value = w.rippleStrength
@@ -960,7 +1147,7 @@ function applyCameraView(
 
 const FOG_COLOR = 0xb8d4f0
 /** Thin distant haze — late start, long ramp. */
-const FOG_NEAR = 3000
+const FOG_NEAR = 800
 const FOG_FAR = 14000
 /** Fog stays off until the pierce-in lands on the preset view. */
 let fogAllowed = false
@@ -1727,6 +1914,8 @@ function setupDebugPanel() {
     waterColor: `#${((water?.params.color.value as THREE.Color | undefined) ?? new THREE.Color()).getHexString()}`,
     flowSpeed: water?.flowSpeed ?? 0,
     showFlow: water?.showFlow ?? false,
+    speedByWidth: water?.speedByWidth ?? false,
+    colorByWidth: water?.colorByWidth ?? false,
     showUv: water?.showUv ?? false,
     rippleStrength: Number(water?.params.rippleStrength.value ?? 0),
     rippleScale: Number(water?.params.rippleScale.value ?? 1),
@@ -1999,6 +2188,18 @@ function setupDebugPanel() {
       .name('显示流向')
       .onChange((value) => {
         water.showFlow = value
+      })
+    waterFolder
+      .add(params, 'speedByWidth')
+      .name('河宽控制流速')
+      .onChange((value: boolean) => {
+        water.speedByWidth = value
+      })
+    waterFolder
+      .add(params, 'colorByWidth')
+      .name('河宽控制颜色')
+      .onChange((value: boolean) => {
+        water.colorByWidth = value
       })
     waterFolder
       .add(params, 'showUv')
@@ -2407,10 +2608,18 @@ async function loadAllModels() {
       setModelShadowFlags(model, url)
       interveneImportedModel(model, url)
       if (/SM_DaoLu/i.test(url)) {
+        applyRoadTextureAnisotropy(model)
         roadHighlight?.dispose()
         roadHighlight = attachRoadHighlight(model)
       }
+      if (/SM_MS_BT/i.test(url)) {
+        towerReveal?.dispose()
+        towerReveal = attachTowerLayerReveal(model)
+        installIntakeTowerApi()
+        syncTowerUi()
+      }
       if (/SM_MS_DaBa/i.test(url)) {
+        applyDamRoadMarkingAnisotropy(model)
         model.traverse((obj) => {
           const mesh = obj as THREE.Mesh
           if (!(mesh as THREE.Mesh & { isMesh?: boolean }).isMesh) return
@@ -2643,6 +2852,8 @@ async function initScene() {
               heightPx: renderer.domElement.clientHeight
             })
           }
+          towerReveal?.update(dt)
+          if (towerReveal) syncTowerUi()
           updateTreeSeason(now / 1000)
           if (cloudMirror) cloudMirror.update(renderer, camera, waterHeight)
           orthoDrape?.update(camera)
@@ -2686,6 +2897,7 @@ async function initScene() {
 }
 
 onMounted(() => {
+  installIntakeTowerApi()
   void initScene()
 })
 
@@ -2729,6 +2941,10 @@ onBeforeUnmount(() => {
   disposeTreeScatter()
   roadHighlight?.dispose()
   roadHighlight = null
+  towerReveal?.dispose()
+  towerReveal = null
+  towerLayerCount.value = 0
+  delete window.intakeTower
   cachedTreePlacements = null
   meshletPipeline = null
   standardPipeline = null
@@ -2868,6 +3084,21 @@ onBeforeUnmount(() => {
       <div class="stats-row"><span>贴图数量</span><span>{{ statsTextures }}</span></div>
       <div class="stats-row"><span>显存占用（估算）</span><span>{{ statsVram }}</span></div>
       <div class="stats-row"><span>植被</span><span>{{ statsTrees }}</span></div>
+    </div>
+    <div
+      v-if="!loading && !errorMessage && !sceneLoading && !introFlying && towerLayerCount"
+      class="tower-panel"
+    >
+      <div class="pick-title">进水塔分层</div>
+      <div class="pick-row">
+        <span>已叠层</span>
+        <span>{{ towerShown }} / {{ towerLayerCount }}</span>
+      </div>
+      <div class="tower-actions">
+        <button type="button" :disabled="towerPlaying" @click="playIntakeTower">逐层累加</button>
+        <button type="button" @click="showIntakeTower(towerShown - 1)">收一层</button>
+        <button type="button" @click="showIntakeTower(towerShown + 1)">加一层</button>
+      </div>
     </div>
     <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying && pickedModelName" class="pick-panel">
       <div class="pick-title">已拾取</div>
@@ -3130,6 +3361,42 @@ onBeforeUnmount(() => {
 
 .stats-row span:last-child {
   text-align: right;
+}
+
+.tower-panel {
+  position: absolute;
+  left: 16px;
+  top: 16px;
+  min-width: 220px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(17, 19, 24, 0.78);
+  color: #f5f7fa;
+  font-size: 13px;
+  line-height: 1.5;
+  z-index: 6;
+}
+
+.tower-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.tower-actions button {
+  flex: 1;
+  padding: 4px 6px;
+  border: 1px solid rgba(158, 208, 255, 0.35);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #f5f7fa;
+  font: inherit;
+  cursor: pointer;
+}
+
+.tower-actions button:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .pick-panel {
