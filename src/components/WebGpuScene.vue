@@ -10,7 +10,7 @@ import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
 import { GUI } from 'three/addons/libs/lil-gui.module.min.js'
 import { MeshletDrawingPipeline } from 'three/addons/pipelines/MeshletDrawingPipeline.js'
 import { allowMeshletsWithLogarithmicDepth } from '../lib/meshletLogDepthCompat'
-import { getSunDirectionECEF } from '@takram/three-atmosphere'
+import { getMoonDirectionECEF, getSunDirectionECEF } from '@takram/three-atmosphere'
 import { AtmosphereContext, AtmosphereLight, AtmosphereLightNode, aerialPerspective, skyBackground, skyEnvironment } from '@takram/three-atmosphere/webgpu'
 import { Ellipsoid, Geodetic, radians } from '@takram/three-geospatial'
 import { lensFlare, type LensFlareNode } from '@takram/three-geospatial/webgpu'
@@ -22,6 +22,9 @@ import { createReservoirWater, type ReservoirWaterHandle } from '../lib/Reservoi
 import { SunGlareNode } from '../lib/SunGlareNode'
 import { createBacklightVeil, type BacklightVeilHandle } from '../lib/BacklightVeil'
 import { createCloudMirror, type CloudMirrorHandle } from '../lib/CloudMirror'
+import { createCloudScreenPass, type CloudScreenPassHandle } from '../lib/CloudScreenPass'
+import { createAdaptiveResolution, type AdaptiveResolutionHandle } from '../lib/AdaptiveResolution'
+import { bakeTreeShadeMask, type TreeShadeMask } from '../lib/TreeShadeMask'
 import { VOLUME_CLOUD_LAYER, createVolumeCloudLayer, loadVolumeCloudTextures, type VolumeCloudLayerHandle } from '../lib/VolumeCloudLayer'
 import { loadFoliagePoints, type FoliagePlacement } from '../lib/FoliagePoints'
 import { createTreeScatter, type TreeScatterHandle } from '../lib/TreeScatterLayer'
@@ -236,6 +239,12 @@ let waterNormalMap0: THREE.Texture | null = null
 let waterNormalMap1: THREE.Texture | null = null
 let reservoirWater: ReservoirWaterHandle | null = null
 let treeScatter: TreeScatterHandle | TreeMeshletHandle | null = null
+/** Where the tree crowns are, for shading the ground under them. */
+let treeShadeMask: TreeShadeMask | null = null
+/** Share of the ground colour removed under a full canopy. */
+const TREE_SHADE_STRENGTH = 0.6
+/** The thrown shadow is sampled at most this far toward the sun, in metres. */
+const TREE_SHADE_MAX_REACH = 30
 let roadHighlight: RoadHighlightHandle | null = null
 let towerReveal: TowerLayerHandle | null = null
 let meshletPipeline: MeshletDrawingPipeline | null = null
@@ -257,6 +266,12 @@ const treeOptions = { ...DEFAULT_TREE_OPTIONS }
 let volumeCloud: VolumeCloudLayerHandle | null = null
 let backlightVeil: BacklightVeilHandle | null = null
 let cloudMirror: CloudMirrorHandle | null = null
+/** Chooses the pixel ratio from frame times; null when the ratio is fixed. */
+let adaptiveResolution: AdaptiveResolutionHandle | null = null
+/** Clouds drawn at reduced resolution and blended in after the scene pass; null = drawn in the scene pass. */
+let cloudScreen: CloudScreenPassHandle | null = null
+/** The scene after aerial perspective, with the clouds from `cloudScreen` if it is in use. */
+let hazedNode: unknown = null
 /** World-space height of the water that mirrors the clouds. */
 let waterHeight = 0
 let frameLastTime = 0
@@ -316,7 +331,7 @@ let useMsaa = false
 
 function rebuildPipelineOutput() {
   if (!renderPipeline || !scenePass || !colorGrade) return
-  const hazed = aerialNode ?? scenePass
+  const hazed = hazedNode ?? aerialNode ?? scenePass
   const base = lensFlareEnabled && lensFlareNode ? lensFlareNode : hazed
   // Lens flare and the scene pass are both color nodes. The TSL `add` overloads
   // do not list that union, so the arguments are widened here.
@@ -1484,11 +1499,35 @@ function updateAtmosphereSun() {
     atmosphereDate,
     atmosphereContext.sunDirectionECEF.value as THREE.Vector3
   )
+  // Nothing here draws the moon or its light, but its direction must be a real
+  // one: the sky environment redraws its cube map and PMREM whenever the angle
+  // to the last direction it saw is above a threshold, and against a zero
+  // vector that angle is always 90 degrees, so it redrew them every frame.
+  getMoonDirectionECEF(
+    atmosphereDate,
+    atmosphereContext.moonDirectionECEF.value as THREE.Vector3
+  )
   applySunIntensity()
 }
 
 // AtmosphereLight keeps lighting the terrain at close to daytime strength
 // after the sun has set, so the direct light is switched off below the horizon.
+function clearTreeShade() {
+  dxTerrainGrade?.setTreeShade(null)
+  treeShadeMask?.texture.dispose()
+  treeShadeMask = null
+}
+
+/** Rebuilds the ground shade from the current trees. */
+function refreshTreeShade() {
+  clearTreeShade()
+  if (!treeScatter || !('footprints' in treeScatter)) return
+  dxTerrainGrade ??= createDxTerrainColorGrade()
+  treeShadeMask = bakeTreeShadeMask(treeScatter.footprints())
+  dxTerrainGrade.setTreeShade(treeShadeMask)
+  applySunIntensity()
+}
+
 function applySunIntensity() {
   if (!atmosphereContext || !atmosphereLight) return
   const sinElevation = worldUpECEF
@@ -1503,6 +1542,19 @@ function applySunIntensity() {
       .copy(atmosphereContext.sunDirectionECEF.value as THREE.Vector3)
       .transformDirection(worldFromECEF)
     heightFog.params.sunDirection.value.copy(sunDirectionWorld)
+    if (dxTerrainGrade) {
+      // The middle of a tree's shadow lies half the tree's height, projected
+      // along the sun's rays, away from the trunk.
+      const horizontal = Math.hypot(sunDirectionWorld.x, sunDirectionWorld.z)
+      const reach = Math.min(
+        ((treeShadeMask?.meanHeight ?? 0) * 0.5 * horizontal) / Math.max(sunDirectionWorld.y, 0.05),
+        TREE_SHADE_MAX_REACH
+      )
+      ;(dxTerrainGrade.treeShade.shift.value as THREE.Vector2)
+        .set(sunDirectionWorld.x, sunDirectionWorld.z)
+        .multiplyScalar(horizontal > 1e-4 ? reach / horizontal : 0)
+      dxTerrainGrade.treeShade.sun.value = THREE.MathUtils.smoothstep(sinElevation, 0, 0.12)
+    }
     // Fog colour follows the daylight: full by ~10° elevation, gone after dusk.
     heightFog.params.daylight.value = THREE.MathUtils.smoothstep(sinElevation, -0.05, 0.18)
     // Canopy: warm translucency toward the sun and a little sky fill in shadow.
@@ -1743,7 +1795,8 @@ async function setupVolumeCloudLayer(options?: {
   })
 
   scene.add(volumeCloud.mesh)
-  camera.layers.enable(VOLUME_CLOUD_LAYER)
+  if (cloudScreen) cloudScreen.setClouds(volumeCloud)
+  else camera.layers.enable(VOLUME_CLOUD_LAYER)
 
   // The sun is part of the sky, behind the clouds, and is bright enough to
   // show through any cloud that is not completely opaque. Now that the clouds
@@ -1780,6 +1833,7 @@ function setupBacklightVeil() {
 function disposeTreeScatter() {
   if (!treeScatter) return
   scene?.remove(treeScatter.group)
+  clearTreeShade()
   treeScatter.dispose()
   treeScatter = null
   statsTrees.value = '0'
@@ -1892,6 +1946,7 @@ async function setupTreeScatter() {
       if (disposed) return
       treeScatter.group.visible = treeOptions.visible
       if (camera) treeScatter.update(camera, performance.now() / 1000)
+      refreshTreeShade()
     } else {
       treeScatter = createTreeScatter({
         placements: cachedTreePlacements,
@@ -2902,6 +2957,8 @@ async function initScene() {
     useMsaa = devQuery?.get('aa') === 'msaa'
     renderer = new THREE.WebGPURenderer({
       antialias: useMsaa,
+      // GPU time per pass, for profiling: read with renderer.resolveTimestampsAsync().
+      trackTimestamp: devQuery?.get('gpuTime') === '1',
       logarithmicDepthBuffer: depthMode === 'log',
       reversedDepthBuffer: depthMode === 'reversed'
     })
@@ -2922,7 +2979,11 @@ async function initScene() {
     setDamKtx2Loader(ktx2Loader)
 
     const { clientWidth, clientHeight } = containerRef.value
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    // `?dpr=` (dev) fixes the pixel ratio; otherwise it follows the frame rate.
+    const fixedPixelRatio = Number(devQuery?.get('dpr') ?? 0)
+    adaptiveResolution =
+      fixedPixelRatio > 0 ? null : createAdaptiveResolution(Math.min(window.devicePixelRatio, 2))
+    renderer.setPixelRatio(adaptiveResolution?.ratio ?? fixedPixelRatio)
     renderer.setSize(clientWidth, clientHeight, false)
     renderer.setClearColor(0x111318, 1)
     renderer.toneMapping = ACESFilmicToneMapping
@@ -2973,10 +3034,29 @@ async function initScene() {
     aerialNode.correctGeometricError = false
     // Wide, low bloom for an HDR camera feel. Threshold is in scene luminance
     // (before the exposure of 5), so only clouds, glints and bright concrete feed it.
-    sceneBloom = bloom(aerialNode as never, SCENE_BLOOM_STRENGTH, 0.65, SCENE_BLOOM_THRESHOLD)
+    // The clouds are ray-marched at half resolution in a pass of their own and
+    // blended in here. That needs a depth texture that can be sampled as plain
+    // perspective depth; otherwise they stay in the scene pass (layer 2).
+    const cloudScale = Number(devQuery?.get('cloud') ?? 0.5)
+    if (!useMsaa && renderer.logarithmicDepthBuffer !== true && cloudScale > 0 && cloudScale < 1) {
+      cloudScreen = createCloudScreenPass({
+        scenePass,
+        camera,
+        scale: cloudScale,
+        reversedDepth: renderer.reversedDepthBuffer === true
+      })
+      hazedNode = cloudScreen.apply(aerialNode)
+      if (volumeCloud) {
+        camera.layers.disable(VOLUME_CLOUD_LAYER)
+        cloudScreen.setClouds(volumeCloud)
+      }
+    } else {
+      hazedNode = aerialNode
+    }
+    sceneBloom = bloom(hazedNode as never, SCENE_BLOOM_STRENGTH, 0.65, SCENE_BLOOM_THRESHOLD)
     sceneBloom.smoothWidth.value = 0.15
     // Ghosts, halo, bloom and spikes around the sun and other bright spots.
-    lensFlareNode = lensFlare(aerialNode as never)
+    lensFlareNode = lensFlare(hazedNode as never)
     applyLensFlareStrength(lensFlareStrength)
     colorGrade = createColorGrade()
     renderPipeline = new THREE.RenderPipeline(renderer)
@@ -2991,6 +3071,7 @@ async function initScene() {
         get light() { return atmosphereLight },
         get fog() { return heightFog },
         get dx() { return dxTerrainGrade },
+        get treeShade() { return treeShadeMask },
         get trees() { return treeScatter },
         get cloud() { return volumeCloud },
         THREE,
@@ -3036,14 +3117,21 @@ async function initScene() {
           const now = performance.now()
           if (frameLastTime === 0) frameLastTime = now
           const dt = Math.min((now - frameLastTime) / 1000, 0.1)
+          const nextPixelRatio = adaptiveResolution?.sample(now - frameLastTime, now) ?? null
+          if (nextPixelRatio !== null) renderer.setPixelRatio(nextPixelRatio)
           frameLastTime = now
           // Keep flight ticking even if a later render pass throws.
           updateCameraFlight(dt)
           promoteHiResIfNeeded()
           if (reservoirWater) reservoirWater.update(dt)
           if (volumeCloud) volumeCloud.update(dt, camera.position.y)
+          if (cloudScreen) cloudScreen.update()
           if (backlightVeil) backlightVeil.update(camera, dt)
           if (treeScatter) treeScatter.update(camera, now / 1000)
+          if (dxTerrainGrade) {
+            dxTerrainGrade.treeShade.strength.value =
+              treeShadeMask && treeScatter?.group.visible ? TREE_SHADE_STRENGTH : 0
+          }
           if (camera && controls && renderer.domElement) {
             roadHighlight?.update(now / 1000, {
               distance: camera.position.distanceTo(controls.target),
@@ -3133,6 +3221,10 @@ onBeforeUnmount(() => {
     volumeCloud.dispose()
     volumeCloud = null
   }
+  if (cloudScreen) {
+    cloudScreen.dispose()
+    cloudScreen = null
+  }
   if (backlightVeil) {
     scene?.remove(backlightVeil.object)
     backlightVeil.dispose()
@@ -3154,6 +3246,7 @@ onBeforeUnmount(() => {
   }
   progressiveSlots = []
   materialIntervention = null
+  clearTreeShade()
   dxTerrainGrade = null
   materialConfigFileRules = []
   materialConfigFileUrl = null
@@ -3175,6 +3268,7 @@ onBeforeUnmount(() => {
   colorGrade = null
   heightFog = null
   aerialNode = null
+  hazedNode = null
   sceneBloom = null
   if (orthoDrape) {
     orthoDrape.dispose()

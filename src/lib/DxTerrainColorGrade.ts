@@ -6,6 +6,8 @@
  * @FilePath: \demo\src\lib\DxTerrainColorGrade.ts
  * @Description: 这是默认设置,请设置`customMade`, 打开koroFileHeader查看配置 进行设置: https://github.com/OBKoro1/koro1FileHeader/wiki/%E9%85%8D%E7%BD%AE
  */
+import * as THREE from 'three/webgpu'
+import type { TreeShadeMask } from './TreeShadeMask'
 import {
   Fn,
   float,
@@ -19,7 +21,9 @@ import {
   positionWorld,
   saturation,
   smoothstep,
+  texture,
   uniform,
+  vec2,
   vec3,
   vibrance
 } from 'three/tsl'
@@ -42,6 +46,9 @@ import {
  * One shared instance drives every terrain material, so the GUI sliders and
  * sceneConfig values move near and background tiles together.
  */
+const emptyShade = new THREE.DataTexture(new Uint8Array([0]), 1, 1, THREE.RedFormat, THREE.UnsignedByteType)
+emptyShade.needsUpdate = true
+
 function buildDxTerrainColorGrade() {
   const strength = uniform(1)
   /** 0 = neutral, 1 = strong warm bias. */
@@ -78,6 +85,24 @@ function buildDxTerrainColorGrade() {
 
   const matchNear = (color: ReturnType<typeof vec3>) =>
     saturation(color.sub(nearBlack).max(0).mul(nearGain), nearSaturation)
+
+  // Shade from the tree crowns (see TreeShadeMask): one sample straight down
+  // for the ground under a crown, one toward the sun for the shadow it throws.
+  const shadeMap = texture(emptyShade)
+  const shadeOrigin = uniform(new THREE.Vector2())
+  const shadeInverseSize = uniform(new THREE.Vector2())
+  /** Metres toward the sun, to the middle of a tree's shadow. */
+  const shadeShift = uniform(new THREE.Vector2())
+  /** How much of the ground colour the shade removes; 0 turns it off. */
+  const treeShadeStrength = uniform(0)
+  /** Weight of the thrown shadow: 1 in full sun, 0 after sunset. */
+  const treeShadeSun = uniform(1)
+  const treeShade = Fn(() => {
+    const uv = vec2(positionWorld.x, positionWorld.z).sub(shadeOrigin).mul(shadeInverseSize)
+    const under = shadeMap.sample(uv).r
+    const thrown = shadeMap.sample(uv.add(shadeShift.mul(shadeInverseSize))).r.mul(treeShadeSun)
+    return float(1).sub(max(under.mul(0.75), thrown).mul(treeShadeStrength))
+  })()
 
   const buildNode = (near: boolean) => Fn(() => {
     const input = (near ? matchNear(materialColor.rgb as never) : materialColor).toVar()
@@ -155,7 +180,7 @@ function buildDxTerrainColorGrade() {
     const scale = min(float(1), capped.div(outLuma))
     rgb.assign(rgb.mul(scale))
 
-    return mix(input, rgb, strength)
+    return mix(input, rgb, strength).mul(treeShade)
   })()
 
   /** Background tiles. */
@@ -181,7 +206,18 @@ function buildDxTerrainColorGrade() {
       nearSaturation
     },
     colorNode,
-    nearColorNode
+    nearColorNode,
+    /** The crown map to shade the ground with, or null for none. */
+    setTreeShade: (mask: TreeShadeMask | null) => {
+      shadeMap.value = mask?.texture ?? emptyShade
+      if (!mask) {
+        ;(shadeInverseSize.value as THREE.Vector2).set(0, 0)
+        return
+      }
+      ;(shadeOrigin.value as THREE.Vector2).copy(mask.origin)
+      ;(shadeInverseSize.value as THREE.Vector2).set(1 / mask.size.x, 1 / mask.size.y)
+    },
+    treeShade: { strength: treeShadeStrength, sun: treeShadeSun, shift: shadeShift }
   }
 }
 

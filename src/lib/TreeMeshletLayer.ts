@@ -61,7 +61,7 @@ const SPECIES: SpeciesDef[] = [
 
 const PLACEMENT_MIN_SPACING = 8.5
 /** Metres: below → mid leaf cards; above → ez-tree billboard impostor. */
-const LEAF_NEAR_DISTANCE = 1050
+const LEAF_NEAR_DISTANCE = 800
 const LEAF_NEAR_HYSTERESIS = 80
 /**
  * Far → distant impostor. Past ~2 km a tree is a few pixels tall, and the far
@@ -69,7 +69,7 @@ const LEAF_NEAR_HYSTERESIS = 80
  * frame in the overview, so the distant level keeps the coverage with fewer,
  * bigger cards.
  */
-const LEAF_DISTANT_DISTANCE = 2000
+const LEAF_DISTANT_DISTANCE = 1600
 const LEAF_DISTANT_HYSTERESIS = 120
 /** Distant canopies are dropped past this (fading over FAR_FADE_WIDTH); the photo terrain carries the forest there. */
 const LEAF_FAR_END = 6000
@@ -156,6 +156,8 @@ export interface TreeMeshletHandle {
    * far impostors shrink away over the last FAR_FADE_WIDTH before `farEnd`.
    */
   setLeafLodDistances: (distances: { near?: number; distant?: number; farEnd?: number }) => void
+  /** Per tree: trunk x, trunk z, crown radius, height (metres); see TREE_FOOTPRINT_STRIDE. */
+  footprints: () => Float32Array
   update: (camera: THREE.Camera, elapsedSeconds: number) => void
   dispose: () => void
 }
@@ -196,6 +198,9 @@ interface SpeciesBatch {
   leafOrder: Uint32Array
   /** Canopy bounding sphere in model space of the near-leaf geometry. */
   canopySphere: THREE.Sphere
+  /** Horizontal crown radius and height of the tree's top, in model space. */
+  crownRadius: number
+  crownTop: number
   /** Per-tree colour variation, two floats per tree (see TREE_VARIATION_ATTRIBUTE). */
   variation: Float32Array
   leafNearVariation: THREE.InstancedBufferAttribute
@@ -676,6 +681,8 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
       leafRing,
       leafOrder,
       canopySphere,
+      crownRadius: crown.radius,
+      crownTop: crownBox.max.y,
       variation,
       leafNearVariation,
       leafFarVariation,
@@ -888,6 +895,20 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     setWindFrequency(value) {
       runtime.windFrequency = value
       applyWind()
+    },
+    footprints() {
+      const out = new Float32Array(placements.length * 4)
+      let n = 0
+      for (const batch of batches) {
+        for (let i = 0; i < batch.positions.length; i++) {
+          const scale = batch.baseScales[i].y * runtime.scale
+          out[n++] = batch.positions[i].x
+          out[n++] = batch.positions[i].z
+          out[n++] = batch.crownRadius * scale
+          out[n++] = batch.crownTop * scale
+        }
+      }
+      return out.subarray(0, n)
     },
     setLeafLodDistances({ near, distant, farEnd }) {
       if (near !== undefined) leafNearDistance = Math.max(50, near)

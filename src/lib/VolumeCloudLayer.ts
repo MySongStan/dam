@@ -67,6 +67,13 @@ export interface VolumeCloudLayerParams {
 export interface VolumeCloudLayerHandle {
   mesh: THREE.Mesh
   material: THREE.NodeMaterial
+  /**
+   * A second material for the same clouds, for drawing them to a target of
+   * their own that has no scene depth to test against. `clip` maps a
+   * world-space ray direction node to the distance at which that ray reaches
+   * scene geometry; the march stops there.
+   */
+  createClippedMaterial: (clip: (rayDirection: unknown) => unknown) => THREE.NodeMaterial
   params: VolumeCloudLayerParams
   /** Wind in m/s: x/z drift the whole field, y scrolls the shape noise so clouds evolve. */
   wind: THREE.Vector3
@@ -262,12 +269,6 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
 
   const geometry = new THREE.BoxGeometry(1, 1, 1)
   const material = new THREE.NodeMaterial()
-  material.side = THREE.BackSide
-  material.transparent = true
-  material.depthWrite = false
-  // Scene fog is measured at the far side of the box, not at the cloud.
-  material.fog = false
-  material.premultipliedAlpha = true
 
   const halfSize = size.clone().multiplyScalar(0.5)
   const boxMin = uniform(position.clone().sub(halfSize))
@@ -397,7 +398,10 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
       return exp(depth.mul(density).negate())
     })()
 
-  material.colorNode = Fn(() => {
+  // `clip` gives, for a world-space ray direction, the distance past which the
+  // ray is behind scene geometry. It is only used where the clouds are drawn to
+  // a target of their own with no depth buffer to test against.
+  const buildColorNode = (clip: ((rayDirection: ShaderNode) => ShaderNode) | null) => Fn(() => {
     const result = vec4(0).toVar()
 
     const rayOrigin = cameraPosition
@@ -410,6 +414,7 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
     const tMax = max(tA, tB)
     const tNear = max(max(tMin.x, tMin.y), max(tMin.z, 0)).toVar()
     const tFar = min(min(tMax.x, tMax.y), tMax.z).toVar()
+    if (clip) tFar.assign(min(tFar, clip(rayDirection)))
 
     If(tFar.greaterThan(tNear), () => {
       // Sun and sky light at the cloud layer, from the same atmosphere that
@@ -627,6 +632,18 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
     return result
   })()
 
+  const configureMaterial = (target: THREE.NodeMaterial) => {
+    target.side = THREE.BackSide
+    target.transparent = true
+    target.depthWrite = false
+    // Scene fog is measured at the far side of the box, not at the cloud.
+    target.fog = false
+    target.premultipliedAlpha = true
+  }
+  configureMaterial(material)
+  material.colorNode = buildColorNode(null)
+  const extraMaterials: THREE.NodeMaterial[] = []
+
   const mesh = new THREE.Mesh(geometry, material)
   mesh.position.copy(position)
   mesh.scale.copy(size)
@@ -643,6 +660,14 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
     wind,
     sunVisibility,
     viewTransmittance,
+    createClippedMaterial: (clip) => {
+      const clipped = new THREE.NodeMaterial()
+      configureMaterial(clipped)
+      clipped.depthTest = false
+      clipped.colorNode = buildColorNode(clip as (rayDirection: ShaderNode) => ShaderNode)
+      extraMaterials.push(clipped)
+      return clipped
+    },
     update: (deltaSeconds: number, viewerHeight: number) => {
       shown.value = mesh.visible ? 1 : 0
       overviewThinning.value = THREE.MathUtils.lerp(
@@ -658,6 +683,7 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
     dispose: () => {
       geometry.dispose()
       material.dispose()
+      for (const extra of extraMaterials) extra.dispose()
       textures.shape.dispose()
       textures.detail.dispose()
       textures.weather.dispose()
