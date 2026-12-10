@@ -1,6 +1,6 @@
-# 米市水库 WebGPU 场景
+# WebGPU 三维场景
 
-米市水库的三维演示。Vue 3 + Three.js WebGPU，包含大坝与地形模型、水库水面、植被、道路高亮和进水塔分层。
+大坝与库区的三维演示。Vue 3 + Three.js WebGPU，包含大坝与地形模型、水库水面、植被、道路高亮和进水塔分层。
 
 浏览器需要支持 WebGPU（当前的 Chrome 或 Edge）。
 
