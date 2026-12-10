@@ -62,6 +62,20 @@ const PLACEMENT_MIN_SPACING = 8.5
 /** Metres: below → mid leaf cards; above → ez-tree billboard impostor. */
 const LEAF_NEAR_DISTANCE = 1050
 const LEAF_NEAR_HYSTERESIS = 80
+/**
+ * Far → distant impostor. Past ~2 km a tree is a few pixels tall, and the far
+ * cards turn into micro-triangles: drawing a quarter of them was ~30% of the
+ * frame in the overview, so the distant level keeps the coverage with fewer,
+ * bigger cards.
+ */
+const LEAF_DISTANT_DISTANCE = 2000
+const LEAF_DISTANT_HYSTERESIS = 120
+/** Distant canopies are dropped past this (fading over FAR_FADE_WIDTH); the photo terrain carries the forest there. */
+const LEAF_FAR_END = 6000
+/** Far impostors shrink to the ground over this last stretch instead of popping out. */
+const FAR_FADE_WIDTH = 600
+/** Shrink steps across the fade band; matrices are rewritten only when a step changes. */
+const FAR_FADE_STEPS = 16
 /** Instanced vec2 per tree: x per-tree colour value, y stand-level patch (see TreeSeason). */
 const TREE_VARIATION_ATTRIBUTE = 'treeVariation'
 /** Stand-level colour patches are about this many metres across. */
@@ -131,6 +145,11 @@ export interface TreeMeshletHandle {
   setBarkColor: (value: string) => void
   setWindStrength: (value: number) => void
   setWindFrequency: (value: number) => void
+  /**
+   * Leaf LOD distances in metres: `near` switches near cards to far impostors;
+   * far impostors shrink away over the last FAR_FADE_WIDTH before `farEnd`.
+   */
+  setLeafLodDistances: (distances: { near?: number; distant?: number; farEnd?: number }) => void
   update: (camera: THREE.Camera, elapsedSeconds: number) => void
   dispose: () => void
 }
@@ -146,6 +165,8 @@ interface SpeciesBatch {
   bark: THREE.InstancedMesh
   leafNear: THREE.InstancedMesh
   leafFar: THREE.InstancedMesh
+  /** Past LEAF_DISTANT_DISTANCE: a quarter of the far cards, each larger, same material. */
+  leafDistant: THREE.InstancedMesh
   barkMaterial: THREE.MeshStandardNodeMaterial
   leafNearMaterial: THREE.MeshLambertNodeMaterial
   leafFarMaterial: THREE.MeshLambertNodeMaterial
@@ -157,16 +178,19 @@ interface SpeciesBatch {
   positions: THREE.Vector3[]
   quaternions: THREE.Quaternion[]
   baseScales: THREE.Vector3[]
-  /** 0 = near cards, 1 = far impostor */
+  /** 0 = near cards, 1 = far impostor, 2 = distant impostor */
   leafLevel: Int8Array
   /** 1 when the canopy is inside the view frustum (leaf instances only). */
   leafInView: Uint8Array
+  /** Far-impostor size in FAR_FADE_STEPS (FAR_FADE_STEPS = full size). */
+  leafFade: Uint8Array
   /** Canopy bounding sphere in model space of the near-leaf geometry. */
   canopySphere: THREE.Sphere
   /** Per-tree colour variation, two floats per tree (see TREE_VARIATION_ATTRIBUTE). */
   variation: Float32Array
   leafNearVariation: THREE.InstancedBufferAttribute
   leafFarVariation: THREE.InstancedBufferAttribute
+  leafDistantVariation: THREE.InstancedBufferAttribute
   nearMatrices: THREE.Matrix4[]
   farMatrices: THREE.Matrix4[]
 }
@@ -377,6 +401,17 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     leafFarGeometry.branches.dispose()
     ensureNormalAttribute(leafFarGeometry.leaves)
 
+    // A quarter of the far cards, each twice the size: the same canopy area.
+    const leafDistantGeometry = host.createGeometry({
+      sectionStride: 16,
+      segmentFactor: 0.18,
+      leafStride: 56,
+      leafScale: 7.2,
+      billboard: Billboard.Double
+    })
+    leafDistantGeometry.branches.dispose()
+    ensureNormalAttribute(leafDistantGeometry.leaves)
+
     const barkMaterial = makeBarkMaterial(host.branchesMesh.material as THREE.Material)
     const nearLeaf = makeLeafMaterial(host.leavesMesh.material as THREE.Material, def.leafLift, {
       wind: true,
@@ -408,23 +443,33 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
       list.length
     )
     const leafFar = new THREE.InstancedMesh(leafFarGeometry.leaves, farLeaf.material, list.length)
+    const leafDistant = new THREE.InstancedMesh(
+      leafDistantGeometry.leaves,
+      farLeaf.material,
+      list.length
+    )
     bark.name = `MeshletBark_${def.preset}`
     leafNear.name = `MeshletLeafNear_${def.preset}`
     leafFar.name = `MeshletLeafFar_${def.preset}`
+    leafDistant.name = `MeshletLeafDistant_${def.preset}`
     bark.count = list.length
     leafNear.count = 0
     leafFar.count = 0
+    leafDistant.count = 0
     bark.castShadow = runtime.castShadow
     leafNear.castShadow = false
     leafFar.castShadow = false
+    leafDistant.castShadow = false
     bark.receiveShadow = true
     leafNear.receiveShadow = true
     leafFar.receiveShadow = true
+    leafDistant.receiveShadow = true
     bark.frustumCulled = true
     // Leaves are culled per tree on the CPU (assignLeafLod), so the instanced
     // meshes only ever hold trees in view; a whole-batch sphere test adds nothing.
     leafNear.frustumCulled = false
     leafFar.frustumCulled = false
+    leafDistant.frustumCulled = false
 
     const positions: THREE.Vector3[] = []
     const quaternions: THREE.Quaternion[] = []
@@ -433,11 +478,14 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     const farMatrices: THREE.Matrix4[] = []
     const leafLevel = new Int8Array(list.length)
     const leafInView = new Uint8Array(list.length)
+    const leafFade = new Uint8Array(list.length).fill(FAR_FADE_STEPS)
     const variation = new Float32Array(list.length * 2)
     const leafNearVariation = new THREE.InstancedBufferAttribute(new Float32Array(list.length * 2), 2)
     const leafFarVariation = new THREE.InstancedBufferAttribute(new Float32Array(list.length * 2), 2)
     leafNearGeometry.leaves.setAttribute(TREE_VARIATION_ATTRIBUTE, leafNearVariation)
     leafFarGeometry.leaves.setAttribute(TREE_VARIATION_ATTRIBUTE, leafFarVariation)
+    const leafDistantVariation = new THREE.InstancedBufferAttribute(new Float32Array(list.length * 2), 2)
+    leafDistantGeometry.leaves.setAttribute(TREE_VARIATION_ATTRIBUTE, leafDistantVariation)
     leafNearGeometry.leaves.computeBoundingSphere()
     leafFarGeometry.leaves.computeBoundingSphere()
     const canopySphere = leafNearGeometry.leaves.boundingSphere!.clone()
@@ -468,10 +516,12 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     barkGroup.add(bark)
     leafGroup.add(leafNear)
     leafGroup.add(leafFar)
+    leafGroup.add(leafDistant)
     batches.push({
       bark,
       leafNear,
       leafFar,
+      leafDistant,
       barkMaterial,
       leafNearMaterial: nearLeaf.material,
       leafFarMaterial: farLeaf.material,
@@ -485,10 +535,12 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
       baseScales,
       leafLevel,
       leafInView,
+      leafFade,
       canopySphere,
       variation,
       leafNearVariation,
       leafFarVariation,
+      leafDistantVariation,
       nearMatrices,
       farMatrices
     })
@@ -513,26 +565,48 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     for (const batch of batches) {
       let nearCount = 0
       let farCount = 0
+      let distantCount = 0
       for (let i = 0; i < batch.positions.length; i++) {
         if (!batch.leafInView[i]) continue
         const vx = batch.variation[i * 2]
         const vy = batch.variation[i * 2 + 1]
-        if (batch.leafLevel[i] === 0) {
+        const level = batch.leafLevel[i]
+        if (level === 0) {
           batch.leafNearVariation.setXY(nearCount, vx, vy)
           batch.leafNear.setMatrixAt(nearCount++, batch.nearMatrices[i])
-        } else {
+          continue
+        }
+        let instance = batch.farMatrices[i]
+        const fade = batch.leafFade[i]
+        if (fade < FAR_FADE_STEPS) {
+          // Scale about the tree base, so a fading tree sinks into the canopy below.
+          instance = fadeMatrix.copy(instance).scale(fadeScale.setScalar(fade / FAR_FADE_STEPS))
+        }
+        if (level === 1) {
           batch.leafFarVariation.setXY(farCount, vx, vy)
-          batch.leafFar.setMatrixAt(farCount++, batch.farMatrices[i])
+          batch.leafFar.setMatrixAt(farCount++, instance)
+        } else {
+          batch.leafDistantVariation.setXY(distantCount, vx, vy)
+          batch.leafDistant.setMatrixAt(distantCount++, instance)
         }
       }
-      batch.leafNearVariation.needsUpdate = true
-      batch.leafFarVariation.needsUpdate = true
-      batch.leafNear.count = nearCount
-      batch.leafFar.count = farCount
-      batch.leafNear.instanceMatrix.needsUpdate = true
-      batch.leafFar.instanceMatrix.needsUpdate = true
+      for (const [mesh, variation, count] of [
+        [batch.leafNear, batch.leafNearVariation, nearCount],
+        [batch.leafFar, batch.leafFarVariation, farCount],
+        [batch.leafDistant, batch.leafDistantVariation, distantCount]
+      ] as const) {
+        mesh.count = count
+        mesh.instanceMatrix.needsUpdate = true
+        variation.needsUpdate = true
+      }
     }
   }
+
+  const fadeMatrix = new THREE.Matrix4()
+  const fadeScale = new THREE.Vector3()
+  let leafNearDistance = LEAF_NEAR_DISTANCE
+  let leafDistantDistance = LEAF_DISTANT_DISTANCE
+  let leafFarEnd = LEAF_FAR_END
 
   const frustum = new THREE.Frustum()
   const viewProjection = new THREE.Matrix4()
@@ -559,23 +633,36 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     frustum.setFromProjectionMatrix(viewProjection, camera.coordinateSystem)
 
     const cam = camera.position
-    const nearHi = LEAF_NEAR_DISTANCE + LEAF_NEAR_HYSTERESIS
-    const nearLo = LEAF_NEAR_DISTANCE - LEAF_NEAR_HYSTERESIS
+    const nearHi = leafNearDistance + LEAF_NEAR_HYSTERESIS
+    const nearLo = leafNearDistance - LEAF_NEAR_HYSTERESIS
+    const distantHi = leafDistantDistance + LEAF_DISTANT_HYSTERESIS
+    const distantLo = leafDistantDistance - LEAF_DISTANT_HYSTERESIS
+    const fadeStart = leafFarEnd - FAR_FADE_WIDTH
     let changed = force
 
     for (const batch of batches) {
       for (let i = 0; i < batch.positions.length; i++) {
         canopyWorld.copy(batch.canopySphere).applyMatrix4(batch.nearMatrices[i])
         canopyWorld.radius *= CULL_RADIUS_MARGIN
-        const inView = sphereInSidePlanes(canopyWorld) ? 1 : 0
+        const d = batch.positions[i].distanceTo(cam)
+        const inView = d < leafFarEnd && sphereInSidePlanes(canopyWorld) ? 1 : 0
         if (inView !== batch.leafInView[i]) {
           batch.leafInView[i] = inView
           changed = true
         }
-        const d = batch.positions[i].distanceTo(cam)
+        const fade =
+          d > fadeStart
+            ? Math.max(0, Math.ceil(((leafFarEnd - d) / FAR_FADE_WIDTH) * FAR_FADE_STEPS))
+            : FAR_FADE_STEPS
+        if (fade !== batch.leafFade[i]) {
+          batch.leafFade[i] = fade
+          if (inView) changed = true
+        }
         let level = batch.leafLevel[i]
         if (level === 0 && d > nearHi) level = 1
         else if (level === 1 && d < nearLo) level = 0
+        if (level === 1 && d > distantHi) level = 2
+        else if (level === 2 && d < distantLo) level = d < nearLo ? 0 : 1
         if (level !== batch.leafLevel[i]) {
           batch.leafLevel[i] = level
           changed = true
@@ -623,6 +710,7 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
         batch.bark.castShadow = value
         batch.leafNear.castShadow = false
         batch.leafFar.castShadow = false
+        batch.leafDistant.castShadow = false
       }
     },
     setLeafColor(value) {
@@ -648,6 +736,12 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
       runtime.windFrequency = value
       applyWind()
     },
+    setLeafLodDistances({ near, distant, farEnd }) {
+      if (near !== undefined) leafNearDistance = Math.max(50, near)
+      if (distant !== undefined) leafDistantDistance = Math.max(leafNearDistance + 200, distant)
+      if (farEnd !== undefined) leafFarEnd = Math.max(leafNearDistance + FAR_FADE_WIDTH, farEnd)
+      lastViewProjection.makeScale(0, 0, 0)
+    },
     update(camera, elapsedSeconds) {
       for (const batch of batches) {
         batch.leafNearUniforms.uTime.value = elapsedSeconds
@@ -659,12 +753,15 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
         barkGroup.remove(batch.bark)
         leafGroup.remove(batch.leafNear)
         leafGroup.remove(batch.leafFar)
+        leafGroup.remove(batch.leafDistant)
         batch.bark.dispose()
         batch.leafNear.dispose()
         batch.leafFar.dispose()
+        batch.leafDistant.dispose()
         batch.bark.geometry.dispose()
         batch.leafNear.geometry.dispose()
         batch.leafFar.geometry.dispose()
+        batch.leafDistant.geometry.dispose()
         batch.barkMaterial.dispose()
         batch.leafNearMaterial.dispose()
         batch.leafFarMaterial.dispose()
