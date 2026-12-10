@@ -26,8 +26,8 @@
         "material": "Navisworks material6"
       },
       "patch": {
-        "color": "#9b968c",
-        "roughness": 0.82,
+        "color": "#f86676",
+        "roughness": 0.6,
         "metalness": 0,
         "emissive": "#000000",
         "emissiveIntensity": 0,
@@ -42,8 +42,8 @@
         "material": "Material #141"
       },
       "patch": {
-        "color": "#7a8590",
-        "roughness": 0.55,
+        "color": "#5c72d9",
+        "roughness": 0.6,
         "metalness": 0,
         "emissive": "#000000",
         "emissiveIntensity": 0,
@@ -74,8 +74,8 @@
         "material": "Navisworks material7"
       },
       "patch": {
-        "color": "#7a8590",
-        "roughness": 0.55,
+        "color": "#5c72d9",
+        "roughness": 0.6,
         "metalness": 0,
         "emissive": "#000000",
         "emissiveIntensity": 0,
