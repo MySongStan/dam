@@ -89,7 +89,7 @@ const TREE_RENDER_MODE_LABELS: Record<TreeRenderMode, string> = {
 }
 
 const DEFAULT_TREE_OPTIONS = {
-  scale: 1.7,
+  scale: 1.06,
   windStrength: 0,
   windFrequency: 0.5,
   castShadow: true,
