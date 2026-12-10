@@ -1,7 +1,7 @@
 {
   "version": 1,
   "kind": "material-patch-package",
-  "exportedAt": "2026-12-01T08:10:49.204Z",
+  "exportedAt": "2026-12-10T08:00:00.000Z",
   "patches": [
     {
       "id": "patch-SM_MS_DaBa-Navisworks_material8",
@@ -10,11 +10,11 @@
         "material": "Navisworks material8"
       },
       "patch": {
-        "color": "#ffffff",
-        "roughness": 0,
+        "color": "#a8a399",
+        "roughness": 0.8,
         "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -26,11 +26,11 @@
         "material": "Navisworks material6"
       },
       "patch": {
-        "color": "#f86676",
-        "roughness": 0,
+        "color": "#9b968c",
+        "roughness": 0.82,
         "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -42,11 +42,11 @@
         "material": "Material #141"
       },
       "patch": {
-        "color": "#5c72d9",
-        "roughness": 0.2,
-        "metalness": 0.400000005960464,
+        "color": "#7a8590",
+        "roughness": 0.55,
+        "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -58,11 +58,11 @@
         "material": "Material #140"
       },
       "patch": {
-        "color": "#46ef25",
-        "roughness": 0.67,
-        "metalness": 0.400000005960464,
+        "color": "#5f6b45",
+        "roughness": 0.9,
+        "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -74,11 +74,11 @@
         "material": "Navisworks material7"
       },
       "patch": {
-        "color": "#5c72d9",
-        "roughness": 0.196116134524345,
-        "metalness": 0.400000005960464,
+        "color": "#7a8590",
+        "roughness": 0.55,
+        "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -90,11 +90,11 @@
         "material": "M_TL"
       },
       "patch": {
-        "color": "#8c8c8c",
-        "roughness": 0.70710676908493,
-        "metalness": 0.400000005960464,
+        "color": "#8a8780",
+        "roughness": 0.8,
+        "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -106,11 +106,11 @@
         "material": "19_Default_7403"
       },
       "patch": {
-        "color": "#8c8c8c",
-        "roughness": 0.70710676908493,
-        "metalness": 0.400000005960464,
-        "emissive": "#ff0000",
-        "emissiveIntensity": 0.12,
+        "color": "#4b4a47",
+        "roughness": 0.88,
+        "metalness": 0,
+        "emissive": "#000000",
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -122,11 +122,11 @@
         "material": "wq19"
       },
       "patch": {
-        "color": "#6b6b6b",
-        "roughness": 0.70710676908493,
-        "metalness": 0.400000005960464,
+        "color": "#4b4a47",
+        "roughness": 0.88,
+        "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -138,11 +138,11 @@
         "material": "qwwe20"
       },
       "patch": {
-        "color": "#6b6b6b",
-        "roughness": 0.70710676908493,
-        "metalness": 0.400000005960464,
+        "color": "#4b4a47",
+        "roughness": 0.88,
+        "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -154,11 +154,11 @@
         "material": "qweqed_21"
       },
       "patch": {
-        "color": "#6b6b6b",
-        "roughness": 0.70710676908493,
-        "metalness": 0.400000005960464,
+        "color": "#4b4a47",
+        "roughness": 0.88,
+        "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -170,11 +170,11 @@
         "material": "Standard_22"
       },
       "patch": {
-        "color": "#5e5e5e",
-        "roughness": 0.70710676908493,
-        "metalness": 0.400000005960464,
+        "color": "#4b4a47",
+        "roughness": 0.88,
+        "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -186,11 +186,11 @@
         "material": "Standard_23"
       },
       "patch": {
-        "color": "#666666",
-        "roughness": 0.70710676908493,
-        "metalness": 0.400000005960464,
+        "color": "#504f4b",
+        "roughness": 0.88,
+        "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -202,11 +202,11 @@
         "material": "Stqweqrd_24"
       },
       "patch": {
-        "color": "#6e6e6e",
-        "roughness": 0.70710676908493,
-        "metalness": 0.400000005960464,
+        "color": "#555049",
+        "roughness": 0.9,
+        "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -218,11 +218,11 @@
         "material": "Navisworks material3"
       },
       "patch": {
-        "color": "#7d7d7d",
-        "roughness": 0.196116134524345,
+        "color": "#7a7770",
+        "roughness": 0.85,
         "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -235,10 +235,10 @@
       },
       "patch": {
         "color": "#c1bebe",
-        "roughness": 0.70710676908493,
-        "metalness": 0.1,
+        "roughness": 0.8,
+        "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }
@@ -250,11 +250,59 @@
         "material": "Standard_20"
       },
       "patch": {
-        "color": "#808080",
-        "roughness": 0.70710676908493,
-        "metalness": 0.1,
+        "color": "#bdb6a8",
+        "roughness": 0.92,
+        "metalness": 0,
         "emissive": "#000000",
-        "emissiveIntensity": 0.12,
+        "emissiveIntensity": 0,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_MS_DaBa-Navisworks_material1",
+      "match": {
+        "model": "SM_MS_DaBa",
+        "material": "Navisworks material1"
+      },
+      "patch": {
+        "color": "#c4bba3",
+        "roughness": 0.78,
+        "metalness": 0,
+        "emissive": "#000000",
+        "emissiveIntensity": 0,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_MS_DaBa-Navisworks_material5",
+      "match": {
+        "model": "SM_MS_DaBa",
+        "material": "Navisworks material5"
+      },
+      "patch": {
+        "color": "#c4bba3",
+        "roughness": 0.78,
+        "metalness": 0,
+        "emissive": "#000000",
+        "emissiveIntensity": 0,
+        "opacity": 1,
+        "envMapIntensity": 1
+      }
+    },
+    {
+      "id": "patch-SM_DaoLu-3_Default_3137",
+      "match": {
+        "model": "SM_DaoLu",
+        "material": "3_Default_3137"
+      },
+      "patch": {
+        "color": "#8d8a83",
+        "roughness": 0.88,
+        "metalness": 0,
+        "emissive": "#000000",
+        "emissiveIntensity": 0,
         "opacity": 1,
         "envMapIntensity": 1
       }

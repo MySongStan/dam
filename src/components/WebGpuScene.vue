@@ -11,7 +11,7 @@ import { GUI } from 'three/addons/libs/lil-gui.module.min.js'
 import { MeshletDrawingPipeline } from 'three/addons/pipelines/MeshletDrawingPipeline.js'
 import { allowMeshletsWithLogarithmicDepth } from '../lib/meshletLogDepthCompat'
 import { getSunDirectionECEF } from '@takram/three-atmosphere'
-import { AtmosphereContext, AtmosphereLight, AtmosphereLightNode, skyBackground, skyEnvironment } from '@takram/three-atmosphere/webgpu'
+import { AtmosphereContext, AtmosphereLight, AtmosphereLightNode, aerialPerspective, skyBackground, skyEnvironment } from '@takram/three-atmosphere/webgpu'
 import { Ellipsoid, Geodetic, radians } from '@takram/three-geospatial'
 import { lensFlare, type LensFlareNode } from '@takram/three-geospatial/webgpu'
 import BloomNode, { bloom } from 'three/addons/tsl/display/BloomNode.js'
@@ -38,6 +38,7 @@ import {
   type SeasonId
 } from '../lib/TreeSeason'
 import { createColorGrade, type ColorGrade } from '../lib/ColorGrade'
+import { createHeightFog, type HeightFog } from '../lib/HeightFog'
 import {
   buildMaterialPatchPackage,
   collectModelMaterials,
@@ -131,6 +132,8 @@ const ATMOSPHERE_LATITUDE = 28.5
 const ATMOSPHERE_ALTITUDE = 2000
 const ATMOSPHERE_DATE = new Date(2026, 10, 13, 12, 0, 0)
 const ATMOSPHERE_YEAR = ATMOSPHERE_DATE.getFullYear()
+/** Clock time at the site is China Standard Time. */
+const SITE_UTC_OFFSET_HOURS = 8
 // The atmosphere works in physical units where sunlit ground is only about
 // 0.05-0.1, so daylight needs an exposure well above 1 to look like daylight.
 const SCENE_EXPOSURE = 5
@@ -253,6 +256,14 @@ let debugGui: GUI | null = null
 let renderPipeline: THREE.RenderPipeline | null = null
 let scenePass: ReturnType<typeof pass> | null = null
 let roadBloom: BloomNode | null = null
+/** Physically based haze between the camera and every surface, from the sky model. */
+let aerialNode: ReturnType<typeof aerialPerspective> | null = null
+/** Soft filmic bloom of the whole frame (clouds, water glints, sunlit concrete). */
+let sceneBloom: BloomNode | null = null
+/** Valley haze with sun-side in-scattering; replaces the flat THREE.Fog. */
+let heightFog: HeightFog | null = null
+const sunDirectionWorld = new THREE.Vector3()
+const worldFromECEF = new THREE.Matrix4()
 let colorGrade: ColorGrade | null = null
 let lensFlareNode: LensFlareNode | null = null
 /** When false the flare stays out of the pipeline so it costs nothing. */
@@ -264,6 +275,13 @@ let lensFlareStrength = 1
 const LENS_FLARE_FEATURE = 1e-5
 const LENS_FLARE_BLOOM = 0.05
 const LENS_FLARE_THRESHOLD = 5
+const SCENE_BLOOM_STRENGTH = 0.12
+const SCENE_BLOOM_THRESHOLD = 0.22
+/** Road overlay: a calm warm-white guide line instead of a pulsing lava glow. */
+const ROAD_CORE_COLOR = '#ffe2a8'
+const ROAD_RIM_COLOR = '#ffb45c'
+const ROAD_INTENSITY = 0.35
+const ROAD_SPEED = 0.3
 
 function applyLensFlareStrength(strength: number) {
   if (!lensFlareNode) return
@@ -276,11 +294,14 @@ function applyLensFlareStrength(strength: number) {
 
 function rebuildPipelineOutput() {
   if (!renderPipeline || !scenePass || !colorGrade) return
-  const base = lensFlareEnabled && lensFlareNode ? lensFlareNode : scenePass
+  const hazed = aerialNode ?? scenePass
+  const base = lensFlareEnabled && lensFlareNode ? lensFlareNode : hazed
   // Lens flare and the scene pass are both color nodes. The TSL `add` overloads
   // do not list that union, so the arguments are widened here.
-  const color = roadBloom ? add(base as never, roadBloom as never) : base
-  renderPipeline.outputNode = colorGrade.apply(color)
+  let color: unknown = base
+  if (sceneBloom) color = add(color as never, sceneBloom as never)
+  if (roadBloom) color = add(color as never, roadBloom as never)
+  renderPipeline.outputNode = colorGrade.apply(color as never)
   renderPipeline.needsUpdate = true
 }
 
@@ -1153,11 +1174,20 @@ const FOG_FAR = 14000
 let fogAllowed = false
 
 function clearSceneFog() {
-  if (scene) scene.fog = null
+  if (!scene) return
+  scene.fog = null
+  ;(scene as unknown as { fogNode: unknown }).fogNode = null
 }
 
 function applyFogForView() {
   if (!scene) return
+  // Height fog: exponential in altitude, warm toward the sun, cool away from it.
+  // It replaces the flat-coloured distance fog, which washed out the frame.
+  if (heightFog) {
+    scene.fog = null
+    ;(scene as unknown as { fogNode: unknown }).fogNode = fogAllowed ? heightFog.node : null
+    return
+  }
   if (!fogAllowed) {
     clearSceneFog()
     return
@@ -1436,6 +1466,15 @@ function applySunIntensity() {
     .dot(atmosphereContext.sunDirectionECEF.value as THREE.Vector3)
   atmosphereLight.intensity =
     sunIntensity * THREE.MathUtils.smoothstep(sinElevation, SUN_CUTOFF_SIN_ELEVATION, 0)
+  if (heightFog) {
+    worldFromECEF.copy(atmosphereContext.matrixWorldToECEF.value as THREE.Matrix4).invert()
+    sunDirectionWorld
+      .copy(atmosphereContext.sunDirectionECEF.value as THREE.Vector3)
+      .transformDirection(worldFromECEF)
+    heightFog.params.sunDirection.value.copy(sunDirectionWorld)
+    // Fog colour follows the daylight: full by ~10° elevation, gone after dusk.
+    heightFog.params.daylight.value = THREE.MathUtils.smoothstep(sinElevation, -0.05, 0.18)
+  }
 }
 
 function isLeapYear(year: number): boolean {
@@ -1459,7 +1498,9 @@ function applyAtmosphereDate() {
   atmosphereDayOfYear = day
   const wholeHours = Math.floor(atmosphereTimeOfDay)
   const minutes = Math.round((atmosphereTimeOfDay - wholeHours) * 60)
-  atmosphereDate = new Date(year, 0, day, wholeHours, minutes, 0, 0)
+  // The site keeps China Standard Time (UTC+8). Build the instant in UTC so the
+  // sun does not move with the viewer's own time zone.
+  atmosphereDate = new Date(Date.UTC(year, 0, day, wholeHours - SITE_UTC_OFFSET_HOURS, minutes, 0, 0))
   updateAtmosphereSun()
 }
 
@@ -1492,6 +1533,7 @@ function applyTreeSeasonConfig(cfg: SceneConfig) {
 function setupAtmosphere() {
   if (!scene || !renderer || !camera) return
 
+  heightFog = createHeightFog()
   atmosphereContext = new AtmosphereContext()
   atmosphereContext.camera = camera
 
@@ -2231,10 +2273,10 @@ function setupDebugPanel() {
     const highlight = roadHighlight
     const roadParams = {
       enabled: true,
-      coreColor: '#ffc21a',
-      rimColor: '#ff2a12',
-      intensity: 1,
-      speed: 0.7,
+      coreColor: ROAD_CORE_COLOR,
+      rimColor: ROAD_RIM_COLOR,
+      intensity: ROAD_INTENSITY,
+      speed: ROAD_SPEED,
       bloomStrength: Number(roadBloom?.strength.value ?? 0.32),
       bloomRadius: Number(roadBloom?.radius.value ?? 0.42)
     }
@@ -2611,6 +2653,10 @@ async function loadAllModels() {
         applyRoadTextureAnisotropy(model)
         roadHighlight?.dispose()
         roadHighlight = attachRoadHighlight(model)
+        roadHighlight.setCoreColor(ROAD_CORE_COLOR)
+        roadHighlight.setRimColor(ROAD_RIM_COLOR)
+        roadHighlight.setIntensity(ROAD_INTENSITY)
+        roadHighlight.setSpeed(ROAD_SPEED)
       }
       if (/SM_MS_BT/i.test(url)) {
         towerReveal?.dispose()
@@ -2793,24 +2839,59 @@ async function initScene() {
     })
     roadMrt.setBlendMode('roadGlow', new THREE.BlendMode(THREE.AdditiveBlending))
     scenePass.setMRT(roadMrt)
-    roadBloom = bloom(scenePass.getTextureNode('roadGlow'), 0.32, 0.42, 0.04)
+    roadBloom = bloom(scenePass.getTextureNode('roadGlow'), 0.16, 0.28, 0.04)
     roadBloom.smoothWidth.value = 0.08
+    // Warm white core falling off to soft amber, not lava red.
     const roadBloomTints: Array<[number, number, number]> = [
-      [1, 0.95, 0.4],
-      [1, 0.62, 0.12],
-      [1, 0.28, 0.05],
-      [0.85, 0.1, 0.02],
-      [0.5, 0.04, 0.01]
+      [1, 0.96, 0.82],
+      [1, 0.86, 0.6],
+      [1, 0.74, 0.45],
+      [0.9, 0.6, 0.35],
+      [0.6, 0.4, 0.25]
     ]
     roadBloomTints.forEach((rgb, index) => {
       roadBloom?.bloomTintColors[index]?.set(rgb[0], rgb[1], rgb[2])
     })
+    // Aerial perspective: transmittance + in-scattering from the same atmosphere
+    // LUTs as the sky, so distant ridges fade into a matching blue haze (UE's
+    // SkyAtmosphere aerial perspective). Sky pixels keep the background and the
+    // volumetric clouds that were already drawn there.
+    aerialNode = aerialPerspective(
+      scenePass.getTextureNode('output') as never,
+      scenePass.getTextureNode('depth') as never
+    )
+    aerialNode.skyNode = null
+    aerialNode.correctGeometricError = false
+    // Wide, low bloom for an HDR camera feel. Threshold is in scene luminance
+    // (before the exposure of 5), so only clouds, glints and bright concrete feed it.
+    sceneBloom = bloom(aerialNode as never, SCENE_BLOOM_STRENGTH, 0.65, SCENE_BLOOM_THRESHOLD)
+    sceneBloom.smoothWidth.value = 0.15
     // Ghosts, halo, bloom and spikes around the sun and other bright spots.
-    lensFlareNode = lensFlare(scenePass)
+    lensFlareNode = lensFlare(aerialNode as never)
     applyLensFlareStrength(lensFlareStrength)
     colorGrade = createColorGrade()
     renderPipeline = new THREE.RenderPipeline(renderer)
     rebuildPipelineOutput()
+    if (import.meta.env.DEV) {
+      // Dev-only handle for A/B checks of the look from the console.
+      ;(window as unknown as Record<string, unknown>).__look = {
+        get renderer() { return renderer },
+        get aerial() { return aerialNode },
+        get bloom() { return sceneBloom },
+        get grade() { return colorGrade },
+        get light() { return atmosphereLight },
+        get fog() { return heightFog },
+        get dx() { return dxTerrainGrade },
+        get camera() { return camera },
+        get controls() { return controls },
+        setAerial(on: boolean) {
+          aerialNode = on ? aerialNode ?? null : null
+          rebuildPipelineOutput()
+        },
+        setTime: (h: number) => setAtmosphereTime(h),
+        rebuild: () => rebuildPipelineOutput()
+      }
+    }
 
     // Scene config may override intro / lighting before the first frame.
     loadingStage.value = '读取场景配置…'
@@ -2972,6 +3053,9 @@ onBeforeUnmount(() => {
   scenePass = null
   renderPipeline = null
   colorGrade = null
+  heightFog = null
+  aerialNode = null
+  sceneBloom = null
   if (orthoDrape) {
     orthoDrape.dispose()
     orthoDrape = null

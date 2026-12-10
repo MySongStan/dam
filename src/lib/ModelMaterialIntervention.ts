@@ -1,4 +1,5 @@
 import * as THREE from 'three/webgpu'
+import { createDxTerrainColorGrade } from './DxTerrainColorGrade'
 
 /**
  * Post-load intervention for imported model materials.
@@ -708,7 +709,57 @@ export function mergeMaterialRules(
     codeRules.map((rule) => rule.id).filter((id): id is string => Boolean(id))
   )
   const fromFile = fileRules.filter((rule) => !rule.id || !codeIds.has(rule.id))
-  return [...fromFile, ...codeRules]
+  const overridden = new Set([...codeIds, ...fromFile.map((rule) => rule.id)])
+  const baseline = physicalBaselineRules().filter((rule) => !overridden.has(rule.id))
+  // Baseline first: file patches and code rules still win on the same material.
+  return [...baseline, ...fromFile, ...codeRules]
+}
+
+/** Photo-textured terrain tiles: near (`M_MS_DX_*`) and background (`M_DMS_DX_*`). */
+const TERRAIN_MATERIAL = /^M_D?MS_DX_/
+const BACKGROUND_TERRAIN_MATERIAL = /^M_DMS_DX_/
+const ROAD_MODEL = /SM_DaoLu/i
+
+/**
+ * Physically plausible defaults for every imported (non-water) material.
+ *
+ * The source GLBs export every material with metalness 0.4 and many with
+ * roughness ~0.2. Nothing in this scene is bare metal, and at 0.4 metalness
+ * the diffuse term loses 40% while the specular picks up the albedo tint —
+ * terrain turns muddy, concrete reads as a dark mirror and asphalt as plastic.
+ * These rules reset everything to dielectric with roughness that matches the
+ * surface class (Unreal-style reference values):
+ *   terrain / dry soil ≈ 0.95, asphalt ≈ 0.88, concrete and the rest ≥ 0.75.
+ */
+export function physicalBaselineRules(): MaterialInterventionRule[] {
+  return [
+    {
+      id: 'pbr-baseline-dielectric',
+      patch: (ctx) => {
+        const mat = ctx.material as THREE.MeshStandardMaterial
+        if (!('metalness' in mat) || !('roughness' in mat)) return
+        const name = ctx.materialName
+        if (TERRAIN_MATERIAL.test(name)) {
+          // Aerial photos already carry baked AO / sky light; keep the sky
+          // reflection low so slopes facing away from the sun do not go grey.
+          return { metalness: 0, roughness: 0.95, envMapIntensity: 0.85 }
+        }
+        if (ROAD_MODEL.test(ctx.modelUrl)) {
+          return { metalness: 0, roughness: Math.max(mat.roughness, 0.88) }
+        }
+        return { metalness: 0, roughness: Math.max(mat.roughness, 0.75) }
+      }
+    },
+    {
+      // The near tiles get the same grade from the scene's own rule; the
+      // 25 km background tile was left raw, so distant ridges read as flat
+      // muddy brown next to the graded valley.
+      id: 'dx-background-terrain-grade',
+      match: { material: BACKGROUND_TERRAIN_MATERIAL },
+      asNodeMaterial: 'standard',
+      nodes: () => ({ colorNode: createDxTerrainColorGrade().colorNode })
+    }
+  ]
 }
 
 const DEFAULT_MATERIAL_CONFIG_URLS = [

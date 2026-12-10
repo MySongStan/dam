@@ -41,19 +41,19 @@ const SPECIES: SpeciesDef[] = [
     preset: 'Pine Large',
     weight: 0.64,
     evergreen: true,
-    leafLift: new THREE.Color(1.12, 1.48, 1.02)
+    leafLift: new THREE.Color(1.0, 1.1, 0.95)
   },
   {
     preset: 'Pine Medium',
     weight: 0.26,
     evergreen: true,
-    leafLift: new THREE.Color(1.15, 1.45, 1.05)
+    leafLift: new THREE.Color(1.02, 1.08, 0.96)
   },
   {
     // Last entry takes the remainder, so this stays a sparse accent.
     preset: 'Oak Medium',
     weight: 0.1,
-    leafLift: new THREE.Color(1.1, 1.4, 1.0)
+    leafLift: new THREE.Color(1.0, 1.06, 0.95)
   }
 ]
 

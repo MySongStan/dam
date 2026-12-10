@@ -10,11 +10,19 @@ import {
 import {
   Fn,
   clamp,
+  color,
   dot,
+  float,
   materialColor,
   mix,
   mx_noise_float,
+  cameraPosition,
+  normalize,
   positionWorld,
+  pow,
+  saturate,
+  sin,
+  smoothstep,
   uniform,
   vec2,
   vec3,
@@ -26,6 +34,23 @@ export { Season, SEASON_LABELS, SEASONS, seasonCycle }
 export type SeasonId = (typeof SEASONS)[number]
 
 const SEASON_USERDATA = 'treeSeason'
+
+/**
+ * Shared foliage translucency (sun shining through leaves toward the camera).
+ * Radiance defaults to black, so the term is inert until the scene feeds the
+ * sun direction / colour with `setLeafBacklight` each frame.
+ */
+const leafBacklightDirection = uniform(new THREE.Vector3(0, 1, 0))
+const leafBacklightRadiance = uniform(new THREE.Color(0, 0, 0))
+
+/**
+ * @param directionToSun world-space unit vector pointing at the sun
+ * @param radiance linear colour in the same units as the lit scene
+ */
+export function setLeafBacklight(directionToSun: THREE.Vector3, radiance: THREE.Color) {
+  ;(leafBacklightDirection.value as THREE.Vector3).copy(directionToSun).normalize()
+  ;(leafBacklightRadiance.value as THREE.Color).copy(radiance)
+}
 
 export interface SeasonLeafOptions {
   /** Pine / needle canopy — mild green-only palette, no autumn orange. */
@@ -101,22 +126,67 @@ export function applySeasonLeafColor(
   )
   const evergreen = uniform(options.evergreen ? 1 : 0)
   const leafTint = uniform(tint)
+  const seasonalOn = options.seasonal !== false
 
-  material.colorNode = Fn(() => {
+  const leafColor = Fn(() => {
     // materialColor = material.color × map (incl. alpha) — same as ez-tree stock.
     const base = materialColor
-    const luma = dot(base.rgb, vec3(0.2126, 0.7152, 0.0722))
-    const detail = clamp(luma.div(meanLuminance), 0.35, 2)
+    const lumaWeights = vec3(0.2126, 0.7152, 0.0722)
+    const luma = dot(base.rgb, lumaWeights)
+    // Texture luminance keeps the needle / leaf structure, but a narrow, softened
+    // range stops individual cards from sparkling into high-frequency noise.
+    const rawDetail = clamp(luma.div(meanLuminance), 0.6, 1.45)
+    const detail = mix(float(1), rawDetail, 0.7)
+
     const xz = vec2(positionWorld.x, positionWorld.z)
-    const n1 = mx_noise_float(vec3(xz.mul(0.02), 0))
-    const n2 = mx_noise_float(vec3(xz.mul(0.12), 1))
-    const blend = clamp(n1.mul(0.45).add(n2.mul(0.2)).add(0.5), 0, 1)
-    const deciduous = mix(seasonUniforms.uLeafColorA, seasonUniforms.uLeafColorB, blend)
-    const needle = mix(seasonUniforms.uEvergreenColorA, seasonUniforms.uEvergreenColorB, blend)
-    // Palette × texture luminance detail × mild tint (keep tint ~white for true autumn orange).
-    const seasonal = mix(deciduous, needle, evergreen).mul(detail).mul(leafTint)
-    const amount = seasonStrength.mul(seasonUniforms.uSeasonAmount)
+    // ~per-tree variation (trees are ~9 m apart) and stand-level patches.
+    const perTree = mx_noise_float(vec3(xz.mul(0.085), 7)).mul(0.5).add(0.5)
+    const stand = mx_noise_float(vec3(xz.mul(0.0045), 3)).mul(0.5).add(0.5)
+    // Second, decorrelated per-tree value without a third noise lookup.
+    const perTree2 = sin(perTree.mul(9.0).add(stand.mul(5.0))).mul(0.5).add(0.5)
+    const blend = clamp(perTree.mul(0.7).add(stand.mul(0.3)), 0, 1)
+
+    // Evergreen forest: deep, slightly blue-olive conifer greens. The ez-tree
+    // evergreen palette only nudges the hue with the season.
+    const deep = color(0x2a4422)
+    const mid = color(0x3d5c2e)
+    const olive = color(0x56663a)
+    const blueGreen = color(0x2b4a38)
+    const conifer = mix(deep, mid, perTree).toVar()
+    conifer.assign(mix(conifer, olive, smoothstep(0.45, 0.95, stand).mul(0.55)))
+    conifer.assign(mix(conifer, blueGreen, smoothstep(0.55, 0.9, perTree2).mul(0.6)))
+    const ezNeedle = mix(seasonUniforms.uEvergreenColorA, seasonUniforms.uEvergreenColorB, blend)
+    const ezNeedleLuma = dot(ezNeedle, lumaWeights).max(0.001)
+    const coniferLuma = dot(conifer, lumaWeights)
+    const needle = mix(conifer, ezNeedle.mul(coniferLuma.div(ezNeedleLuma)), 0.25)
+
+    // Broadleaf: summer olive, and only some trees turn. The ez-tree autumn
+    // palette is pure orange / gold, so it is desaturated and darkened into
+    // muted russet / ochre before it is used as an accent.
+    const summerOlive = color(0x46622c)
+    const ezLeaf = mix(seasonUniforms.uLeafColorA, seasonUniforms.uLeafColorB, perTree2)
+    const ezLeafLuma = dot(ezLeaf, lumaWeights)
+    const tamedLeaf = mix(vec3(ezLeafLuma), ezLeaf, 0.62).mul(0.72)
+    const turned = smoothstep(0.42, 0.78, perTree)
+    const broadleaf = mix(summerOlive, tamedLeaf, turned)
+
+    const seasonal = mix(broadleaf, needle, evergreen).mul(detail).mul(leafTint)
+    // The curated palette carries most of the colour; the (lifted) map albedo
+    // only keeps a trace so the baked texture hue cannot take over.
+    const amount = seasonalOn
+      ? mix(float(0.82), float(1), seasonUniforms.uSeasonAmount)
+      : float(0)
     return vec4(mix(base.rgb, seasonal, amount), base.a)
+  })()
+  material.colorNode = leafColor
+
+  // Thin-leaf translucency: strongest when the camera looks toward the sun
+  // through the canopy. Kept small and smooth so it reads as glow, not sparkle.
+  material.emissiveNode = Fn(() => {
+    const view = normalize(positionWorld.sub(cameraPosition))
+    const forward = saturate(view.dot(leafBacklightDirection))
+    const sss = pow(forward, 4).mul(0.35).add(pow(forward, 16).mul(0.4))
+    return leafColor.rgb.mul(leafBacklightRadiance).mul(sss)
   })()
 
   const seasonData: SeasonLeafUserData = {

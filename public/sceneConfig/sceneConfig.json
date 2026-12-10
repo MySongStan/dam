@@ -30,17 +30,17 @@
     "flightDuration": 4.8
   },
   "atmosphere": {
-    "timeOfDay": 12,
+    "timeOfDay": 16,
     "dayOfYear": 317,
     "sunGlare": 1,
     "backlight": 1
   },
   "lighting": {
-    "sunIntensity": 0.9,
+    "sunIntensity": 1.0,
     "directSun": true,
     "castShadow": true,
-    "environmentIntensity": 1.3,
-    "exposure": 5
+    "environmentIntensity": 1.0,
+    "exposure": 4.0
   },
   "lensFlare": {
     "enabled": true,
@@ -49,37 +49,37 @@
   },
   "colorGrade": {
     "enabled": true,
-    "saturation": 1.1,
+    "saturation": 1.08,
     "vibrance": 0,
-    "contrast": 1,
+    "contrast": 1.12,
     "gamma": 1,
     "hue": 0,
     "temperature": 0,
-    "tint": -0.11
+    "tint": 0
   },
   "volumeCloud": {
     "visible": true,
-    "coverage": 0.33,
-    "density": 0.015,
+    "coverage": 0.42,
+    "density": 0.012,
     "detail": 0.39,
     "brightness": 1
   },
   "water": {
-    "color": "#1c3d36",
-    "flowSpeed": 5,
+    "color": "#1d4b4f",
+    "flowSpeed": 1.2,
     "showFlow": false,
     "showUv": false,
-    "rippleStrength": 0.55,
+    "rippleStrength": 0.35,
     "rippleScale": 1,
-    "clarity": 0.8
+    "clarity": 3.5
   },
   "dxTerrain": {
     "strength": 1,
-    "warmth": 0.6,
-    "saturationBoost": 1.33,
-    "vibranceBoost": -0.3,
-    "chalkCrush": 0.55,
-    "contrast": 1.12,
-    "hueShift": 0.2
+    "warmth": 0,
+    "saturationBoost": 1.08,
+    "vibranceBoost": 0,
+    "chalkCrush": 0.3,
+    "contrast": 1.05,
+    "hueShift": 0
   }
 }

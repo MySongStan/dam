@@ -33,6 +33,8 @@ import {
   positionWorld,
   pow,
   reflect,
+  saturate,
+  screenUV,
   smoothstep,
   texture,
   transformDirection,
@@ -173,6 +175,36 @@ const FAR_ROUGHNESS_START = 400
 const FAR_ROUGHNESS_END = 5000
 /** The water thins out over this many meters toward the edge of a strip, where the strip ends above the ground. */
 const BANK_FADE = 4
+/**
+ * Where the water meets the ground the surface fades in over this much
+ * vertical depth, so the shoreline is a soft wet edge instead of a cut line.
+ */
+const SHORE_FADE_DEPTH = 0.35
+/**
+ * Light that crosses the water loses red first, then green: clear mountain
+ * water turns the bed jade, then teal, then deep blue-green. Coefficients per
+ * metre of water at clarity 1, relative to blue (blue's own loss is the
+ * clarity fade itself).
+ */
+const ABSORPTION_RELATIVE = [0.85, 0.16, 0.0] as const
+/** Turquoise the water scatters back where it is a few metres deep. */
+const SHALLOW_SCATTER = [0.045, 0.16, 0.15] as const
+/** Vertical depth, metres, over which the scatter turns from shallow to deep. */
+const SCATTER_DEPTH_NEAR = 0.6
+const SCATTER_DEPTH_FAR = 9
+/**
+ * Screen-space refraction: the bed seen through the ripples is shifted by the
+ * ripple tilt times this fraction of the screen, growing with depth up to
+ * REFRACTION_DEPTH metres, and shrinking with distance to the camera.
+ */
+const REFRACTION_STRENGTH = 0.06
+const REFRACTION_DEPTH = 3
+const REFRACTION_DISTANCE = 250
+/** Lapping foam along the shore: up to this vertical depth, at most this opaque. */
+const FOAM_DEPTH = 0.45
+const FOAM_OPACITY = 0.55
+/** Size of the foam's broken patches along the shore, in metres. */
+const FOAM_PATCH = 3.5
 /**
  * The strip is wider than the terrain. Where the depth behind the surface is
  * farther than this, there is no river bed, so the water is not drawn.
@@ -448,10 +480,10 @@ function disposeSourceMesh(mesh: THREE.Mesh) {
 export function createReservoirWater(options: ReservoirWaterOptions): ReservoirWaterHandle {
   const { source, rippleMaps } = options
 
-  const color = uniform(new THREE.Color('#1c3d36'))
+  const color = uniform(new THREE.Color('#1d4b4f'))
   const rippleStrength = uniform(0.25)
   const rippleScale = uniform(1)
-  const clarity = uniform(0.8)
+  const clarity = uniform(3.5)
   const layers = RIPPLE_LAYERS.map((layer) => ({
     ...layer,
     radians: THREE.MathUtils.degToRad(layer.angle)
@@ -534,7 +566,60 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     float(1).sub(smoothstep(widthFast, widthSlow, attribute('channelWidth', 'float')))
   const fastColor = mix(color, vec3(0.16, 0.5, 0.44), 0.88)
   const variedColor = mix(color.mul(0.55), fastColor, fastness())
-  material.colorNode = mix(color, variedColor, colorByWidth)
+  const bodyColor = mix(color, variedColor, colorByWidth)
+
+  /** Cosine of the angle between the line of sight and straight up. */
+  const cosViewUp = (): ShaderNode => max(normalize(cameraPosition.sub(positionWorld)).y, 0.02)
+  /** Metres of water straight down under this point of the surface. */
+  const verticalDepth = (): ShaderNode => waterPath().mul(cosViewUp())
+  /** Schlick Fresnel of the level surface toward the camera. */
+  const levelFresnel = (): ShaderNode =>
+    float(WATER_F0).add(float(1 - WATER_F0).mul(pow(float(1).sub(cosViewUp()), 5)))
+
+  /** Broken lapping foam where the water is only a hand deep. */
+  const shoreFoam = (): ShaderNode => {
+    const depth = verticalDepth()
+    const band = smoothstep(0, FOAM_DEPTH * 0.25, depth).mul(smoothstep(FOAM_DEPTH, FOAM_DEPTH * 0.35, depth))
+    const lap = mx_noise_float(vec3(stream.x.div(FOAM_PATCH), alongAt(0.25).div(FOAM_PATCH), flowTime.mul(0.05)))
+    const broken = smoothstep(-0.15, 0.45, lap)
+    // Far away the band is thinner than a pixel and would only shimmer.
+    const near = smoothstep(900, 250, length(positionView))
+    return band.mul(broken).mul(near).mul(FOAM_OPACITY)
+  }
+
+  // Light scattered inside the water body: turquoise where it is a few metres
+  // deep, the water colour where it is deep. Foam is lit like any surface.
+  material.colorNode = Fn(() => {
+    const deepness = smoothstep(SCATTER_DEPTH_NEAR, SCATTER_DEPTH_FAR, verticalDepth())
+    const shallow = mix(vec3(...SHALLOW_SCATTER), bodyColor, 0.45)
+    const scatter = mix(shallow, bodyColor, deepness)
+    return mix(scatter, vec3(0.82, 0.86, 0.85), shoreFoam())
+  })()
+
+  // What lies under the water, bent by the ripples and tinted by the water it
+  // crosses. It replaces the diffuse term in proportion to how much light
+  // makes it back out; the reflection is added on top by the lighting model.
+  material.backdropNode = Fn(() => {
+    const depth = verticalDepth()
+    const reachNear = float(1).div(float(1).add(length(positionView).div(REFRACTION_DISTANCE)))
+    const bend = normalView.xy
+      .mul(REFRACTION_STRENGTH)
+      .mul(saturate(depth.div(REFRACTION_DEPTH)))
+      .mul(reachNear)
+    const bentUv = screenUV.add(vec2(bend.x, bend.y.negate())).toVar()
+    // Only take the bent sample if what is there is still behind the water;
+    // otherwise a bank or tree in front would smear into the water.
+    const bentBehind = sceneViewZ(bentUv).lessThan(positionView.z)
+    const uv = mix(screenUV, bentUv, bentBehind.select(float(1), float(0)))
+    const bed = viewportSharedTexture(uv).level(float(0)).rgb
+    const path = waterPath()
+    const tint = exp(vec3(...ABSORPTION_RELATIVE).mul(path.div(clarity)).negate())
+    return bed.mul(tint).mul(float(1).sub(levelFresnel()))
+  })()
+  material.backdropAlphaNode = Fn(() => {
+    const seen = exp(waterPath().div(clarity).negate())
+    return seen.mul(float(1).sub(shoreFoam()))
+  })()
 
   // Water lies level whatever the strip under it does, so the ripples tilt
   // straight up rather than the normal of the mesh.
@@ -554,13 +639,11 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     smoothstep(FAR_ROUGHNESS_START, FAR_ROUGHNESS_END, length(positionView))
   )
 
+  // The see-through part is drawn by the backdrop above, tinted by the water,
+  // so the surface itself is solid except where it meets the shore or hangs
+  // past the terrain at the edge of a strip.
   material.opacityNode = Fn(() => {
-    const path = waterPath()
-    const hidden = float(1).sub(exp(path.div(clarity).negate()))
-    // What the surface reflects it reflects however shallow the water is.
-    const cosView = max(normalize(cameraPosition.sub(positionWorld)).y, 0)
-    const fresnel = float(WATER_F0).add(float(1 - WATER_F0).mul(pow(float(1).sub(cosView), 5)))
-    return mix(hidden, 1, fresnel)
+    return smoothstep(0, SHORE_FADE_DEPTH, verticalDepth())
       .mul(smoothstep(0, BANK_FADE, bank))
       .mul(overBed())
   })()

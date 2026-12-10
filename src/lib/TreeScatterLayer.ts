@@ -55,20 +55,20 @@ const TREE_SPECIES: TreeSpecies[] = [
     weight: 0.56,
     heightFactor: 1.15,
     // Bright vivid green — lift value hard so midday maps don't read muddy.
-    leafLift: new THREE.Color(1.15, 1.45, 1.05)
+    leafLift: new THREE.Color(1.02, 1.08, 0.96)
   },
   {
     preset: 'Pine Small',
     weight: 0.34,
     heightFactor: 0.78,
-    leafLift: new THREE.Color(1.12, 1.48, 1.02)
+    leafLift: new THREE.Color(1.0, 1.1, 0.95)
   },
   {
     // Last entry takes the remainder, so this stays a sparse accent.
     preset: 'Oak Medium',
     weight: 0.1,
     heightFactor: 1.0,
-    leafLift: new THREE.Color(1.1, 1.4, 1.0)
+    leafLift: new THREE.Color(1.0, 1.06, 0.95)
   }
 ]
 
