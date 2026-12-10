@@ -390,10 +390,13 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
 
     for (let i = 0; i < list.length; i++) {
       const placement = list[i]
+      // Per-tree size jitter (0.8–1.2) so the stand is not a uniform carpet.
+      const sizeJitter = 0.8 + random() * 0.4
+      const baseScale = placement.scale.clone().multiplyScalar(sizeJitter)
       positions.push(placement.position.clone())
       quaternions.push(placement.quaternion.clone())
-      baseScales.push(placement.scale.clone())
-      scratchScale.copy(placement.scale).multiplyScalar(runtime.scale)
+      baseScales.push(baseScale)
+      scratchScale.copy(baseScale).multiplyScalar(runtime.scale)
       matrix.compose(placement.position, placement.quaternion, scratchScale)
       bark.setMatrixAt(i, matrix)
       nearMatrices.push(matrix.clone())

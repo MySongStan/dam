@@ -42,6 +42,16 @@ const SEASON_USERDATA = 'treeSeason'
  */
 const leafBacklightDirection = uniform(new THREE.Vector3(0, 1, 0))
 const leafBacklightRadiance = uniform(new THREE.Color(0, 0, 0))
+/**
+ * Sky fill for the canopy, as a fraction of the leaf albedo. Leaf cards in
+ * self-shadow otherwise go near-black and the crowns read as dark holes.
+ */
+const leafSkyFill = uniform(new THREE.Color(0, 0, 0))
+
+/** Linear colour × albedo added to every leaf (shadowed canopy fill). */
+export function setLeafSkyFill(fill: THREE.Color) {
+  ;(leafSkyFill.value as THREE.Color).copy(fill)
+}
 
 /**
  * @param directionToSun world-space unit vector pointing at the sun
@@ -146,12 +156,12 @@ export function applySeasonLeafColor(
     const perTree2 = sin(perTree.mul(9.0).add(stand.mul(5.0))).mul(0.5).add(0.5)
     const blend = clamp(perTree.mul(0.7).add(stand.mul(0.3)), 0, 1)
 
-    // Evergreen forest: deep, slightly blue-olive conifer greens. The ez-tree
-    // evergreen palette only nudges the hue with the season.
-    const deep = color(0x2a4422)
-    const mid = color(0x3d5c2e)
-    const olive = color(0x56663a)
-    const blueGreen = color(0x2b4a38)
+    // Evergreen forest: warm olive conifer greens that sit with the yellow-green
+    // forest of the aerial photo under it (cold blue-greens read as stuck-on).
+    const deep = color(0x31441c)
+    const mid = color(0x445c25)
+    const olive = color(0x5e6b32)
+    const blueGreen = color(0x3f5532)
     const conifer = mix(deep, mid, perTree).toVar()
     conifer.assign(mix(conifer, olive, smoothstep(0.45, 0.95, stand).mul(0.55)))
     conifer.assign(mix(conifer, blueGreen, smoothstep(0.55, 0.9, perTree2).mul(0.6)))
@@ -166,8 +176,9 @@ export function applySeasonLeafColor(
     const summerOlive = color(0x46622c)
     const ezLeaf = mix(seasonUniforms.uLeafColorA, seasonUniforms.uLeafColorB, perTree2)
     const ezLeafLuma = dot(ezLeaf, lumaWeights)
-    const tamedLeaf = mix(vec3(ezLeafLuma), ezLeaf, 0.62).mul(0.72)
-    const turned = smoothstep(0.42, 0.78, perTree)
+    const tamedLeaf = mix(vec3(ezLeafLuma), ezLeaf, 0.5).mul(0.68)
+    // Only a few broadleaves turn; scattered orange crowns read as dead trees.
+    const turned = smoothstep(0.62, 0.9, perTree)
     const broadleaf = mix(summerOlive, tamedLeaf, turned)
 
     const seasonal = mix(broadleaf, needle, evergreen).mul(detail).mul(leafTint)
@@ -186,7 +197,7 @@ export function applySeasonLeafColor(
     const view = normalize(positionWorld.sub(cameraPosition))
     const forward = saturate(view.dot(leafBacklightDirection))
     const sss = pow(forward, 4).mul(0.35).add(pow(forward, 16).mul(0.4))
-    return leafColor.rgb.mul(leafBacklightRadiance).mul(sss)
+    return leafColor.rgb.mul(leafBacklightRadiance.mul(sss).add(leafSkyFill))
   })()
 
   const seasonData: SeasonLeafUserData = {

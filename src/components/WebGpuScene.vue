@@ -32,6 +32,8 @@ import {
   SEASON_LABELS,
   SEASONS,
   seasonCycle,
+  setLeafBacklight,
+  setLeafSkyFill,
   setTreeSeason,
   syncTreeSeasonFromDayOfYear,
   updateTreeSeason,
@@ -92,7 +94,9 @@ const DEFAULT_TREE_OPTIONS = {
   visible: true,
   // Near-white multiply so baked tint stays bright.
   leafColor: '#ffffff',
-  barkColor: '#ffffff',
+  // Dark grey-brown bark. The stock bark map is pale cream; untinted, every
+  // trunk and branch read as a bright line and the forest sparkled with noise.
+  barkColor: '#5f5047',
   renderMode: 'meshlet' as TreeRenderMode
 }
 
@@ -263,6 +267,8 @@ let sceneBloom: BloomNode | null = null
 /** Valley haze with sun-side in-scattering; replaces the flat THREE.Fog. */
 let heightFog: HeightFog | null = null
 const sunDirectionWorld = new THREE.Vector3()
+const leafBacklightColor = new THREE.Color()
+const leafFillColor = new THREE.Color()
 const worldFromECEF = new THREE.Matrix4()
 let colorGrade: ColorGrade | null = null
 let lensFlareNode: LensFlareNode | null = null
@@ -280,7 +286,7 @@ const SCENE_BLOOM_THRESHOLD = 0.22
 /** Road overlay: a calm warm-white guide line instead of a pulsing lava glow. */
 const ROAD_CORE_COLOR = '#ffe2a8'
 const ROAD_RIM_COLOR = '#ffb45c'
-const ROAD_INTENSITY = 0.35
+const ROAD_INTENSITY = 0.25
 const ROAD_SPEED = 0.3
 
 function applyLensFlareStrength(strength: number) {
@@ -1474,6 +1480,10 @@ function applySunIntensity() {
     heightFog.params.sunDirection.value.copy(sunDirectionWorld)
     // Fog colour follows the daylight: full by ~10° elevation, gone after dusk.
     heightFog.params.daylight.value = THREE.MathUtils.smoothstep(sinElevation, -0.05, 0.18)
+    // Canopy: warm translucency toward the sun and a little sky fill in shadow.
+    const day = heightFog.params.daylight.value as number
+    setLeafBacklight(sunDirectionWorld, leafBacklightColor.setRGB(0.16, 0.13, 0.08).multiplyScalar(day))
+    setLeafSkyFill(leafFillColor.setRGB(0.022, 0.028, 0.038).multiplyScalar(day))
   }
 }
 
@@ -2839,7 +2849,7 @@ async function initScene() {
     })
     roadMrt.setBlendMode('roadGlow', new THREE.BlendMode(THREE.AdditiveBlending))
     scenePass.setMRT(roadMrt)
-    roadBloom = bloom(scenePass.getTextureNode('roadGlow'), 0.16, 0.28, 0.04)
+    roadBloom = bloom(scenePass.getTextureNode('roadGlow'), 0.1, 0.22, 0.04)
     roadBloom.smoothWidth.value = 0.08
     // Warm white core falling off to soft amber, not lava red.
     const roadBloomTints: Array<[number, number, number]> = [

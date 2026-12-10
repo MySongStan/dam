@@ -253,7 +253,7 @@ function henyeyGreenstein(cosTheta: ShaderNode, g: number): ShaderNode {
  * clouds keep their shape from any angle and follow the time of day.
  */
 export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): VolumeCloudLayerHandle {
-  const steps = options.steps ?? 40
+  const steps = options.steps ?? 56
   const lightSteps = options.lightSteps ?? 5
   // Enough for a ray to cross the slab with about half of it inside clouds.
   const maxIterations = Math.round(steps * (1 + REFINEMENT) * 0.5)
@@ -462,8 +462,12 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
       const coarseStep = segment.div(steps).toVar()
       const fineStep = coarseStep.div(REFINEMENT).toVar()
       const extinctionScale = min(density, fineStep.reciprocal().mul(MAX_STEP_DEPTH)).toVar()
-      // Per-pixel offset turns step banding into fine, unstructured grain.
-      const jitter = fract(sin(dot(screenCoordinate.xy, vec2(12.9898, 78.233))).mul(43758.5453))
+      // Per-pixel offset turns step banding into grain. Interleaved gradient
+      // noise (Jimenez 2014) spreads it evenly between neighbours, so without
+      // temporal accumulation it reads as a fine dither, not sand.
+      const jitter = fract(
+        float(52.9829189).mul(fract(dot(screenCoordinate.xy, vec2(0.06711056, 0.00583715))))
+      )
 
       // Distance travelled inside the segment.
       const along = coarseStep.mul(jitter).toVar()

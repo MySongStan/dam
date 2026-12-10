@@ -49,7 +49,7 @@
   },
   "colorGrade": {
     "enabled": true,
-    "saturation": 1.08,
+    "saturation": 1.04,
     "vibrance": 0,
     "contrast": 1.12,
     "gamma": 1,
@@ -76,7 +76,7 @@
   "dxTerrain": {
     "strength": 1,
     "warmth": 0,
-    "saturationBoost": 1.08,
+    "saturationBoost": 1.0,
     "vibranceBoost": 0,
     "chalkCrush": 0.3,
     "contrast": 1.05,
