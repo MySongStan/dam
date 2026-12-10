@@ -9,6 +9,7 @@ import {
 } from '@dgreenheck/ez-tree'
 import {
   Fn,
+  attribute,
   clamp,
   color,
   dot,
@@ -54,6 +55,17 @@ export function setLeafSkyFill(fill: THREE.Color) {
 }
 
 /**
+ * Sky sheen for Lambert leaves: radiance added regardless of albedo. It stands
+ * in for the rough specular sky reflection a PBR leaf gets, which lifts and
+ * softens the canopy toward olive; without it Lambert crowns read too saturated.
+ */
+const leafSkySheen = uniform(new THREE.Color(0, 0, 0))
+
+export function setLeafSkySheen(sheen: THREE.Color) {
+  ;(leafSkySheen.value as THREE.Color).copy(sheen)
+}
+
+/**
  * @param directionToSun world-space unit vector pointing at the sun
  * @param radiance linear colour in the same units as the lit scene
  */
@@ -74,7 +86,17 @@ export interface SeasonLeafOptions {
   meanLuminance?: number
   /** Opt out of seasonal recolour for this material. */
   seasonal?: boolean
+  /**
+   * Per-tree variation as a vec2 node (x: per-tree value, y: stand-level patch,
+   * both ~0.1–0.9). When given, it replaces the two 3D noise lookups per pixel,
+   * which cost more than the rest of the leaf colour.
+   */
+  variation?: ReturnType<typeof attribute<'vec2'>>
+  /** Add the sky sheen (for materials without a specular term, e.g. Lambert). */
+  sheen?: boolean
 }
+
+type LeafNodeMaterial = THREE.MeshStandardNodeMaterial | THREE.MeshLambertNodeMaterial
 
 type SeasonLeafUserData = {
   leafTint: ReturnType<typeof uniform>
@@ -126,7 +148,7 @@ export function readLeafMeanLuminance(material: THREE.Material | THREE.Material[
  * Matches stock ez-tree: `materialColor` already includes map × color — do not sample the map again.
  */
 export function applySeasonLeafColor(
-  material: THREE.MeshStandardNodeMaterial,
+  material: LeafNodeMaterial,
   options: SeasonLeafOptions
 ) {
   const tint = (options.leafTint ?? new THREE.Color(0xffffff)).clone()
@@ -148,10 +170,16 @@ export function applySeasonLeafColor(
     const rawDetail = clamp(luma.div(meanLuminance), 0.6, 1.45)
     const detail = mix(float(1), rawDetail, 0.7)
 
-    const xz = vec2(positionWorld.x, positionWorld.z)
     // ~per-tree variation (trees are ~9 m apart) and stand-level patches.
-    const perTree = mx_noise_float(vec3(xz.mul(0.085), 7)).mul(0.5).add(0.5)
-    const stand = mx_noise_float(vec3(xz.mul(0.0045), 3)).mul(0.5).add(0.5)
+    let perTree, stand
+    if (options.variation) {
+      perTree = options.variation.x
+      stand = options.variation.y
+    } else {
+      const xz = vec2(positionWorld.x, positionWorld.z)
+      perTree = mx_noise_float(vec3(xz.mul(0.085), 7)).mul(0.5).add(0.5)
+      stand = mx_noise_float(vec3(xz.mul(0.0045), 3)).mul(0.5).add(0.5)
+    }
     // Second, decorrelated per-tree value without a third noise lookup.
     const perTree2 = sin(perTree.mul(9.0).add(stand.mul(5.0))).mul(0.5).add(0.5)
     const blend = clamp(perTree.mul(0.7).add(stand.mul(0.3)), 0, 1)
@@ -197,7 +225,8 @@ export function applySeasonLeafColor(
     const view = normalize(positionWorld.sub(cameraPosition))
     const forward = saturate(view.dot(leafBacklightDirection))
     const sss = pow(forward, 4).mul(0.35).add(pow(forward, 16).mul(0.4))
-    return leafColor.rgb.mul(leafBacklightRadiance.mul(sss).add(leafSkyFill))
+    const lit = leafColor.rgb.mul(leafBacklightRadiance.mul(sss).add(leafSkyFill))
+    return options.sheen ? lit.add(leafSkySheen) : lit
   })()
 
   const seasonData: SeasonLeafUserData = {

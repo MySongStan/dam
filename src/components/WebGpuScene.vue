@@ -16,6 +16,7 @@ import { Ellipsoid, Geodetic, radians } from '@takram/three-geospatial'
 import { lensFlare, type LensFlareNode } from '@takram/three-geospatial/webgpu'
 import BloomNode, { bloom } from 'three/addons/tsl/display/BloomNode.js'
 import { add, cameraPosition, color, context, Fn, materialColor, mrt, output, pass, vec4 } from 'three/tsl'
+import * as TSL from 'three/tsl'
 import { createReservoirWater, type ReservoirWaterHandle } from '../lib/ReservoirWater'
 import { SunGlareNode } from '../lib/SunGlareNode'
 import { createBacklightVeil, type BacklightVeilHandle } from '../lib/BacklightVeil'
@@ -34,6 +35,7 @@ import {
   seasonCycle,
   setLeafBacklight,
   setLeafSkyFill,
+  setLeafSkySheen,
   setTreeSeason,
   syncTreeSeasonFromDayOfYear,
   updateTreeSeason,
@@ -269,6 +271,9 @@ let heightFog: HeightFog | null = null
 const sunDirectionWorld = new THREE.Vector3()
 const leafBacklightColor = new THREE.Color()
 const leafFillColor = new THREE.Color()
+/** Full-daylight sky sheen on the (Lambert) canopy; see setLeafSkySheen. */
+const LEAF_SHEEN = new THREE.Color(0.0062, 0.0066, 0.0066)
+const leafSheenColor = new THREE.Color()
 const worldFromECEF = new THREE.Matrix4()
 let colorGrade: ColorGrade | null = null
 let lensFlareNode: LensFlareNode | null = null
@@ -1484,6 +1489,7 @@ function applySunIntensity() {
     const day = heightFog.params.daylight.value as number
     setLeafBacklight(sunDirectionWorld, leafBacklightColor.setRGB(0.16, 0.13, 0.08).multiplyScalar(day))
     setLeafSkyFill(leafFillColor.setRGB(0.022, 0.028, 0.038).multiplyScalar(day))
+    setLeafSkySheen(leafSheenColor.copy(LEAF_SHEEN).multiplyScalar(day))
   }
 }
 
@@ -2918,6 +2924,14 @@ async function initScene() {
         get light() { return atmosphereLight },
         get fog() { return heightFog },
         get dx() { return dxTerrainGrade },
+        get trees() { return treeScatter },
+        THREE,
+        TSL,
+        LEAF_SHEEN,
+        applySunIntensity,
+        get scene() { return scene },
+        get pipeline() { return renderPipeline },
+        get scenePass() { return scenePass },
         get camera() { return camera },
         get controls() { return controls },
         setAerial(on: boolean) {

@@ -2,6 +2,7 @@ import * as THREE from 'three/webgpu'
 import { Billboard, Tree } from '@dgreenheck/ez-tree'
 import {
   Fn,
+  attribute,
   cameraPosition,
   float,
   length,
@@ -61,7 +62,38 @@ const PLACEMENT_MIN_SPACING = 8.5
 /** Metres: below → mid leaf cards; above → ez-tree billboard impostor. */
 const LEAF_NEAR_DISTANCE = 1050
 const LEAF_NEAR_HYSTERESIS = 80
-const LOD_MOVE_EPS_SQ = 4
+/** Instanced vec2 per tree: x per-tree colour value, y stand-level patch (see TreeSeason). */
+const TREE_VARIATION_ATTRIBUTE = 'treeVariation'
+/** Stand-level colour patches are about this many metres across. */
+const STAND_PATCH_SIZE = 220
+
+/** Integer hash → [0, 1). */
+function hash2(x: number, z: number): number {
+  let h = Math.imul(x | 0, 0x27d4eb2d) ^ Math.imul(z | 0, 0x165667b1)
+  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b)
+  h ^= h >>> 13
+  return (h >>> 0) / 4294967296
+}
+
+/** Smooth 2D value noise, centred on 0.5 with most values in 0.2–0.8. */
+function standNoise(x: number, z: number): number {
+  const fx = x / STAND_PATCH_SIZE
+  const fz = z / STAND_PATCH_SIZE
+  const ix = Math.floor(fx)
+  const iz = Math.floor(fz)
+  const tx = fx - ix
+  const tz = fz - iz
+  const sx = tx * tx * (3 - 2 * tx)
+  const sz = tz * tz * (3 - 2 * tz)
+  const a = hash2(ix, iz)
+  const b = hash2(ix + 1, iz)
+  const c = hash2(ix, iz + 1)
+  const d = hash2(ix + 1, iz + 1)
+  const v = a + (b - a) * sx + (c - a) * sz + (a - b - c + d) * sx * sz
+  return 0.5 + (v - 0.5) * 0.7
+}
+/** Canopy spheres are grown by this much for the frustum test, so turning the camera does not show pop-in at the edges. */
+const CULL_RADIUS_MARGIN = 1.35
 
 export interface TreeMeshletOptions {
   placements: FoliagePlacement[]
@@ -115,8 +147,8 @@ interface SpeciesBatch {
   leafNear: THREE.InstancedMesh
   leafFar: THREE.InstancedMesh
   barkMaterial: THREE.MeshStandardNodeMaterial
-  leafNearMaterial: THREE.MeshStandardNodeMaterial
-  leafFarMaterial: THREE.MeshStandardNodeMaterial
+  leafNearMaterial: THREE.MeshLambertNodeMaterial
+  leafFarMaterial: THREE.MeshLambertNodeMaterial
   barkBase: THREE.Color
   leafNearBase: THREE.Color
   leafFarBase: THREE.Color
@@ -127,6 +159,14 @@ interface SpeciesBatch {
   baseScales: THREE.Vector3[]
   /** 0 = near cards, 1 = far impostor */
   leafLevel: Int8Array
+  /** 1 when the canopy is inside the view frustum (leaf instances only). */
+  leafInView: Uint8Array
+  /** Canopy bounding sphere in model space of the near-leaf geometry. */
+  canopySphere: THREE.Sphere
+  /** Per-tree colour variation, two floats per tree (see TREE_VARIATION_ATTRIBUTE). */
+  variation: Float32Array
+  leafNearVariation: THREE.InstancedBufferAttribute
+  leafFarVariation: THREE.InstancedBufferAttribute
   nearMatrices: THREE.Matrix4[]
   farMatrices: THREE.Matrix4[]
 }
@@ -184,11 +224,14 @@ function makeLeafMaterial(
   source: THREE.Material,
   leafLift: THREE.Color,
   opts: { wind: boolean; name: string; evergreen: boolean }
-): { material: THREE.MeshStandardNodeMaterial; uniforms: LeafUniforms } {
+): { material: THREE.MeshLambertNodeMaterial; uniforms: LeafUniforms } {
   const src = (
     Array.isArray(source) ? source[0] : source
   ) as THREE.MeshStandardNodeMaterial
-  const material = new THREE.MeshStandardNodeMaterial()
+  // Lambert, not Standard: leaves are roughness 1 with no visible specular, and
+  // the PBR path (GGX + specular environment) was a third of the frame when
+  // looking over the forest, where many leaf layers are shaded per pixel.
+  const material = new THREE.MeshLambertNodeMaterial()
   material.name = opts.name
   material.map = src.map ?? null
   // leafLift lives on material.color so materialColor (= map × color) stays correct;
@@ -199,8 +242,6 @@ function makeLeafMaterial(
   material.alphaTest = 0.3
   material.transparent = false
   material.depthWrite = true
-  material.metalness = 0
-  material.roughness = 1
   material.dithering = true
 
   const uTime = uniform(0)
@@ -228,7 +269,9 @@ function makeLeafMaterial(
   applySeasonLeafColor(material, {
     evergreen: opts.evergreen,
     leafTint: new THREE.Color(0xffffff),
-    meanLuminance: readLeafMeanLuminance(src)
+    meanLuminance: readLeafMeanLuminance(src),
+    variation: attribute<'vec2'>(TREE_VARIATION_ATTRIBUTE, 'vec2'),
+    sheen: true
   })
 
   const uniforms: LeafUniforms = {
@@ -260,6 +303,8 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
   const sourceCount = rawPlacements.length
   const placements = thinFoliagePlacements(rawPlacements, PLACEMENT_MIN_SPACING)
   const random = mulberry32(20261203)
+  // Separate stream, so the colour variation does not reshuffle tree sizes.
+  const variationRandom = mulberry32(0x5eed7ee5)
   const speciesPlan = buildSpeciesPlan(placements.length, random)
 
   const runtime: TreeMeshletRuntimeParams = {
@@ -293,7 +338,6 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
   const scratchScale = new THREE.Vector3()
   const leafTint = new THREE.Color(leafColor)
   const barkTint = new THREE.Color(barkColor)
-  const lastLodCamera = new THREE.Vector3(Number.POSITIVE_INFINITY, 0, 0)
 
   for (let s = 0; s < SPECIES.length; s++) {
     const list = bySpecies[s]
@@ -377,8 +421,9 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     leafNear.receiveShadow = true
     leafFar.receiveShadow = true
     bark.frustumCulled = true
-    leafNear.frustumCulled = true
-    // Far buckets rewrite matrices often; a stale sphere can drop whole ranges.
+    // Leaves are culled per tree on the CPU (assignLeafLod), so the instanced
+    // meshes only ever hold trees in view; a whole-batch sphere test adds nothing.
+    leafNear.frustumCulled = false
     leafFar.frustumCulled = false
 
     const positions: THREE.Vector3[] = []
@@ -387,6 +432,16 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     const nearMatrices: THREE.Matrix4[] = []
     const farMatrices: THREE.Matrix4[] = []
     const leafLevel = new Int8Array(list.length)
+    const leafInView = new Uint8Array(list.length)
+    const variation = new Float32Array(list.length * 2)
+    const leafNearVariation = new THREE.InstancedBufferAttribute(new Float32Array(list.length * 2), 2)
+    const leafFarVariation = new THREE.InstancedBufferAttribute(new Float32Array(list.length * 2), 2)
+    leafNearGeometry.leaves.setAttribute(TREE_VARIATION_ATTRIBUTE, leafNearVariation)
+    leafFarGeometry.leaves.setAttribute(TREE_VARIATION_ATTRIBUTE, leafFarVariation)
+    leafNearGeometry.leaves.computeBoundingSphere()
+    leafFarGeometry.leaves.computeBoundingSphere()
+    const canopySphere = leafNearGeometry.leaves.boundingSphere!.clone()
+    canopySphere.union(leafFarGeometry.leaves.boundingSphere!)
 
     for (let i = 0; i < list.length; i++) {
       const placement = list[i]
@@ -402,6 +457,10 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
       nearMatrices.push(matrix.clone())
       farMatrices.push(matrix.clone())
       leafLevel[i] = 1
+      // Triangular distribution in 0.25–0.75, like the Perlin noise it replaces:
+      // most trees mid-palette, and only a few broadleaves reach the autumn range.
+      variation[i * 2] = 0.5 + (variationRandom() + variationRandom() - 1) * 0.25
+      variation[i * 2 + 1] = standNoise(placement.position.x, placement.position.z)
     }
     bark.instanceMatrix.needsUpdate = true
     bark.computeBoundingSphere()
@@ -425,6 +484,11 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
       quaternions,
       baseScales,
       leafLevel,
+      leafInView,
+      canopySphere,
+      variation,
+      leafNearVariation,
+      leafFarVariation,
       nearMatrices,
       farMatrices
     })
@@ -445,37 +509,69 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     }
   }
 
-  function rebuildLeafBuckets(force = false) {
+  function rebuildLeafBuckets() {
     for (const batch of batches) {
       let nearCount = 0
       let farCount = 0
       for (let i = 0; i < batch.positions.length; i++) {
+        if (!batch.leafInView[i]) continue
+        const vx = batch.variation[i * 2]
+        const vy = batch.variation[i * 2 + 1]
         if (batch.leafLevel[i] === 0) {
+          batch.leafNearVariation.setXY(nearCount, vx, vy)
           batch.leafNear.setMatrixAt(nearCount++, batch.nearMatrices[i])
         } else {
+          batch.leafFarVariation.setXY(farCount, vx, vy)
           batch.leafFar.setMatrixAt(farCount++, batch.farMatrices[i])
         }
       }
+      batch.leafNearVariation.needsUpdate = true
+      batch.leafFarVariation.needsUpdate = true
       batch.leafNear.count = nearCount
       batch.leafFar.count = farCount
       batch.leafNear.instanceMatrix.needsUpdate = true
       batch.leafFar.instanceMatrix.needsUpdate = true
-      if (force || nearCount > 0) batch.leafNear.computeBoundingSphere()
-      if (force || farCount > 0) batch.leafFar.computeBoundingSphere()
     }
   }
 
-  function assignLeafLod(camera: THREE.Camera, force = false) {
-    const cam = camera.position
-    if (!force && cam.distanceToSquared(lastLodCamera) < LOD_MOVE_EPS_SQ) return
-    lastLodCamera.copy(cam)
+  const frustum = new THREE.Frustum()
+  const viewProjection = new THREE.Matrix4()
+  const lastViewProjection = new THREE.Matrix4().makeScale(0, 0, 0)
+  const canopyWorld = new THREE.Sphere()
 
+  /** Side planes only: near/far depend on the renderer's depth convention, and distance is handled by LOD. */
+  function sphereInSidePlanes(sphere: THREE.Sphere) {
+    for (let p = 0; p < 4; p++) {
+      if (frustum.planes[p].distanceToPoint(sphere.center) < -sphere.radius) return false
+    }
+    return true
+  }
+
+  /**
+   * Per-tree leaf LOD and frustum culling. Runs when the camera moves or turns;
+   * instance buffers are rewritten only when some tree changed level or visibility.
+   */
+  function assignLeafLod(camera: THREE.Camera, force = false) {
+    camera.updateMatrixWorld()
+    viewProjection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+    if (!force && viewProjection.equals(lastViewProjection)) return
+    lastViewProjection.copy(viewProjection)
+    frustum.setFromProjectionMatrix(viewProjection, camera.coordinateSystem)
+
+    const cam = camera.position
     const nearHi = LEAF_NEAR_DISTANCE + LEAF_NEAR_HYSTERESIS
     const nearLo = LEAF_NEAR_DISTANCE - LEAF_NEAR_HYSTERESIS
     let changed = force
 
     for (const batch of batches) {
       for (let i = 0; i < batch.positions.length; i++) {
+        canopyWorld.copy(batch.canopySphere).applyMatrix4(batch.nearMatrices[i])
+        canopyWorld.radius *= CULL_RADIUS_MARGIN
+        const inView = sphereInSidePlanes(canopyWorld) ? 1 : 0
+        if (inView !== batch.leafInView[i]) {
+          batch.leafInView[i] = inView
+          changed = true
+        }
         const d = batch.positions[i].distanceTo(cam)
         let level = batch.leafLevel[i]
         if (level === 0 && d > nearHi) level = 1
@@ -487,11 +583,11 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
       }
     }
 
-    if (changed) rebuildLeafBuckets(force)
+    if (changed) rebuildLeafBuckets()
   }
 
-  // Start with all far impostors until the first camera update.
-  rebuildLeafBuckets(true)
+  // Nothing is drawn until the first camera update decides what is in view.
+  rebuildLeafBuckets()
 
   return {
     group: root,
@@ -519,7 +615,7 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
         batch.bark.instanceMatrix.needsUpdate = true
         batch.bark.computeBoundingSphere()
       }
-      rebuildLeafBuckets(true)
+      rebuildLeafBuckets()
     },
     setCastShadow(value) {
       runtime.castShadow = value
