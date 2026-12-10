@@ -253,7 +253,7 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     visible: initialVisible = true,
     leafColor = '#ffffff',
     barkColor = '#ffffff',
-    windStrength: initialWindStrength = 0.5,
+    windStrength: initialWindStrength = 0,
     windFrequency: initialWindFrequency = 0.5
   } = options
 

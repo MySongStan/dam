@@ -419,7 +419,7 @@ function createInstancedLeafMaterial(
   material.depthWrite = true
 
   const uTime = uniform(0)
-  const uWindStrength = uniform(new THREE.Vector3(0.5, 0, 0.5))
+  const uWindStrength = uniform(new THREE.Vector3(0, 0, 0))
   const uWindFrequency = uniform(0.5)
   const uWindScale = uniform(70)
 
@@ -531,7 +531,7 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     seed = 20261112,
     maxAttemptsPerTree = 60,
     scale: initialScale = 1,
-    windStrength: initialWindStrength = 0.5,
+    windStrength: initialWindStrength = 0,
     windFrequency: initialWindFrequency = 0.5,
     castShadow: initialCastShadow = true,
     visible: initialVisible = true,
