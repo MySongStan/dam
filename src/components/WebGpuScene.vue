@@ -69,7 +69,7 @@ import modelUrls from 'virtual:model-manifest'
 import { createTextureNode, preloadDamTextures, setDamKtx2Loader } from '../lib/DamTextureNode'
 import {
   HIRES_SWAP_DISTANCE,
-  keepProxyOnly,
+  swapToFullModel,
   mapPool,
   proxyUrlForModel,
   sortModelUrlsByPriority,
@@ -2687,14 +2687,17 @@ async function loadAllModels() {
     modelGroup!.add(model)
   }
 
+  /** Proxy terrain to replace with its full model (mesh + maps) once that loads. */
+  const fullModelSwaps: Array<{ url: string; proxy: THREE.Object3D }> = []
+
   // First paint: heavy tiles use low-res textured previews; everything else loads full.
   loadingStage.value = '快速装载场景…'
   progressText.value = '正在并行装载模型（低清材质先出）…'
   await mapPool(urls, 4, async (url) => {
     if (disposed || signal.aborted) return
     const preview = proxyUrlForModel(url)
-    // WXYX 大地形只用 6MB proxy 网格，正射金字塔负责贴图；不再拉 85MB 高清。
-    const proxyOnly = keepProxyOnly(url)
+    // WXYX 大地形：proxy 先出图，稍后整体换成 89MB 高清模型（同一网格，84MB 高清贴图）。
+    const fullSwap = swapToFullModel(url)
     const fetchUrl = preview ?? url
     const fileName = modelNameFromUrl(url)
     try {
@@ -2705,7 +2708,9 @@ async function loadAllModels() {
       }
       integrateModel(model, url)
       void fadeInObject(model)
-      if (preview && !proxyOnly) {
+      if (preview && fullSwap) {
+        fullModelSwaps.push({ url, proxy: model })
+      } else if (preview) {
         progressiveSlots.push({
           url,
           object: model,
@@ -2765,6 +2770,27 @@ async function loadAllModels() {
       progressText.value = `场景已就绪（低清材质），靠近后自动切换高清…${configNote}`
     } else {
       progressText.value = `加载完成：共 ${urls.length} 个模型，已布置 ${treeCount} 棵树${configNote}。`
+    }
+
+    // Full-detail terrain: load in the background, give it the same material
+    // rules, then drop the proxy. The swap is one frame, so there is no gap.
+    for (const swap of fullModelSwaps) {
+      void (async () => {
+        try {
+          const full = await loadModel(loader, swap.url, signal)
+          if (disposed || signal.aborted) {
+            disposeObjectResources(full)
+            return
+          }
+          integrateModel(full, swap.url)
+          swap.proxy.removeFromParent()
+          disposeObjectResources(swap.proxy)
+          console.info(`高清地形网格已替换：${modelNameFromUrl(swap.url)}`)
+        } catch (err) {
+          if (signal.aborted || disposed) return
+          console.error(`高清地形加载失败，继续使用代理模型: ${swap.url}`, err)
+        }
+      })()
     }
 
     // Prefetch hi-res in the background; promoteHiResIfNeeded() swaps when zoomed in.

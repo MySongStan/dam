@@ -43,8 +43,12 @@ export function proxyUrlForModel(url: string): string | null {
   return `${url.slice(0, idx + marker.length)}_proxy/${rest}`
 }
 
-/** 大范围背景地形：只用 proxy 低模，不做高清材质替换（正射贴地另铺）。 */
-export function keepProxyOnly(url: string): boolean {
+/**
+ * 大范围地形：先用 proxy 出图，后台加载高清模型后整体替换。
+ * proxy 与高清模型网格相同（约 108 万三角面），区别只在贴图：约 1MB vs 84MB KTX2。
+ * 正射贴地目前关闭，高清模型自带的贴图就是最终效果。
+ */
+export function swapToFullModel(url: string): boolean {
   return /SM_MS_WXYX_bc/i.test(url)
 }
 
