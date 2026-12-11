@@ -53,13 +53,39 @@ const FRONT_ESTABLISHED = 1e6
 /** Metres past the end of the strip the surge runs before it counts as established. */
 const FRONT_RUN_OUT = 30
 
+/**
+ * Has the concrete the water runs on drawn at its true depth. The scene draws
+ * the parts of the dam with a polygon offset, which pulls them toward the
+ * camera by two pixels' worth of their depth slope so that they win over the
+ * terrain they lie on. That grows with the distance: from a few hundred metres
+ * it is more than the water over the floor of the chute is deep, the floor
+ * came out in front of the water, and the depth the water reads to tell how
+ * much of it there is said none. The chute stands clear of the terrain and
+ * needs no offset. Its material is also that of the intake on the reservoir
+ * side (`SM_MSSK_LSB_01_001`), where the pool lies as thinly over the floor.
+ */
+function drawAtTrueDepth(structure: THREE.Object3D): void {
+  structure.traverse((object) => {
+    const mesh = object as THREE.Mesh
+    if (!mesh.isMesh) return
+    for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
+      if (!material?.polygonOffset) continue
+      material.polygonOffset = false
+      material.needsUpdate = true
+    }
+  })
+}
+
 export function createSpillwayDischarge(
   strip: THREE.Mesh,
   structure: THREE.Object3D | null,
   options: { renderOrder: number }
 ): SpillwayDischargeHandle | null {
-  // The strip dips into the concrete of the chute in places: seat it before the layout is read off it.
-  if (structure) seatSpillwayStrip(strip, structure)
+  if (structure) {
+    drawAtTrueDepth(structure)
+    // The strip dips into the concrete of the chute in places: seat it before the layout is read off it.
+    seatSpillwayStrip(strip, structure)
+  }
   const layout = buildSpillwayLayout(strip, structure)
   if (!layout) return null
 
