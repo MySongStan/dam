@@ -6,6 +6,7 @@ import {
   buildSpillwayLayout,
   createSpillwayState,
   jetFlightSeconds,
+  seatSpillwayStrip,
   spillwaySpeed,
   type SpillwayLayout,
   type SpillwayState
@@ -57,6 +58,8 @@ export function createSpillwayDischarge(
   structure: THREE.Object3D | null,
   options: { renderOrder: number }
 ): SpillwayDischargeHandle | null {
+  // The strip dips into the concrete of the chute in places: seat it before the layout is read off it.
+  if (structure) seatSpillwayStrip(strip, structure)
   const layout = buildSpillwayLayout(strip, structure)
   if (!layout) return null
 

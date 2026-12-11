@@ -156,6 +156,89 @@ export function jetLanding(layout: SpillwayLayout, jet: number, out = new THREE.
   return jetPosition(layout, jet, jetFlightSeconds(layout, jet), out)
 }
 
+/** The least depth of water over the concrete of the chute, in metres. */
+const CHUTE_MIN_DEPTH = 0.3
+/** How far up and down the channel a lift tapers away, in metres. */
+const SEAT_TAPER = 10
+/** How far in from the bank the outer soundings are taken, as a share of the width: clear of the walls. */
+const SEAT_INSET = 0.15
+
+/**
+ * Lifts the rows of the water strip that lie too close to the concrete under
+ * them, or below it, until there are `CHUTE_MIN_DEPTH` metres of water over
+ * the floor; the lift tapers away along the channel, so the surface stays
+ * smooth. Rows with enough water already, and those past the concrete, stay
+ * where they are. Returns the greatest lift in metres.
+ */
+export function seatSpillwayStrip(strip: THREE.Mesh, structure: THREE.Object3D): number {
+  const position = strip.geometry.getAttribute('position')
+  const stream = strip.geometry.getAttribute('stream')
+  if (!position || !stream) return 0
+  strip.updateWorldMatrix(true, false)
+  structure.updateWorldMatrix(true, true)
+
+  const byAlong = new Map<number, { index: number; across: number; point: THREE.Vector3 }[]>()
+  for (let i = 0; i < position.count; i++) {
+    const along = Math.round(stream.getY(i) * 100) / 100
+    const point = new THREE.Vector3().fromBufferAttribute(position, i).applyMatrix4(strip.matrixWorld)
+    let row = byAlong.get(along)
+    if (!row) byAlong.set(along, (row = []))
+    row.push({ index: i, across: stream.getX(i), point })
+  }
+  const rows = [...byAlong.entries()].sort((a, b) => a[0] - b[0])
+
+  const ray = new THREE.Raycaster()
+  const down = new THREE.Vector3(0, -1, 0)
+  const origin = new THREE.Vector3()
+  const short = rows.map(([, row]) => {
+    row.sort((a, b) => a.across - b.across)
+    const low = row[0].point
+    const high = row[row.length - 1].point
+    let need = 0
+    for (const { point } of row) {
+      // Soundings at the banks would land on the walls.
+      const share = low.distanceTo(point) / Math.max(low.distanceTo(high), 1e-6)
+      origin.copy(low).lerp(high, THREE.MathUtils.clamp(share, SEAT_INSET, 1 - SEAT_INSET))
+      const surface = origin.y
+      origin.y += 3
+      ray.set(origin, down)
+      ray.far = 12
+      for (const hit of ray.intersectObject(structure, true)) {
+        const depth = surface - hit.point.y
+        // Whatever stands well above the water is not the floor.
+        if (depth < -1.5) continue
+        need = Math.max(need, CHUTE_MIN_DEPTH - depth)
+        break
+      }
+    }
+    return need
+  })
+
+  const toLocal = strip.matrixWorld.clone().invert()
+  let greatest = 0
+  rows.forEach(([along, row], i) => {
+    let lift = 0
+    for (let j = 0; j < rows.length; j++) {
+      if (short[j] <= 0) continue
+      const taper = 1 - Math.abs(rows[j][0] - along) / SEAT_TAPER
+      if (taper > 0) lift = Math.max(lift, short[j] * (j === i ? 1 : taper))
+    }
+    if (lift <= 0) return
+    greatest = Math.max(greatest, lift)
+    for (const { index, point } of row) {
+      point.y += lift
+      point.applyMatrix4(toLocal)
+      position.setXYZ(index, point.x, point.y, point.z)
+    }
+  })
+  if (greatest > 0) {
+    position.needsUpdate = true
+    strip.geometry.computeBoundingBox()
+    strip.geometry.computeBoundingSphere()
+  }
+  return greatest
+}
+
 /**
  * Reads the layout from the rebuilt water strip of the spillway (rows of
  * vertices from bank to bank, with a `stream` attribute of metres across and
