@@ -36,6 +36,7 @@ import { createNightSky } from '../lib/NightSky'
 import { collectPavements } from '../lib/RoadHighlight'
 import { WEATHER_KINDS, createWeather, type WeatherHandle, type WeatherKind } from '../lib/Weather'
 import { weatherState } from '../lib/WeatherState'
+import { createSpillwayDischarge, type SpillwayDischargeHandle } from '../lib/SpillwayDischarge'
 import { SunGlareNode } from '../lib/SunGlareNode'
 import { createBacklightVeil, type BacklightVeilHandle } from '../lib/BacklightVeil'
 import { createCloudMirror, type CloudMirrorHandle } from '../lib/CloudMirror'
@@ -153,6 +154,8 @@ const waterRising = ref(false)
 const waterDepthShown = ref(true)
 /** Whether the scene is switched to its night view. */
 const nightMode = ref(false)
+/** Whether the spillway gate is open (or opening). */
+const spillwayOpen = ref(false)
 const weatherKind = ref<WeatherKind>('clear')
 
 const statsFps = ref('0')
@@ -276,6 +279,20 @@ let roadHighlight: RoadHighlightHandle | null = null
 let nightLights: NightLightsHandle | null = null
 let nightSky: ReturnType<typeof createNightSky> | null = null
 let weather: WeatherHandle | null = null
+let spillway: SpillwayDischargeHandle | null = null
+/** The water strip that runs down the spillway chute, and the concrete it runs in. */
+const SPILLWAY_WATER_NAME = 'SM_MSSK_Water_023'
+const SPILLWAY_STRUCTURE_NAME = 'SM_MSSK_LSB_01_002'
+/** How many times the rivers' speed the ordinary water in the spillway runs at. */
+const SPILLWAY_WATER_RUSH = 2.6
+/** Radiance of white spray in full daylight, and by night. */
+const SPILLWAY_DAY_LIGHT = new THREE.Color(0.27, 0.27, 0.26)
+const SPILLWAY_NIGHT_LIGHT = new THREE.Color(0.012, 0.017, 0.03)
+/** What moonlight and the night sky add to white water, as the night pass adds it to pale ground. */
+const SPILLWAY_NIGHT_GLOW = new THREE.Color(0.024, 0.034, 0.06)
+/** Share of the daylight that is left on spray under a closed-in sky. */
+const SPILLWAY_OVERCAST_LIGHT = 0.6
+const spillwayLight = new THREE.Color()
 /**
  * What the weather changes, as it was before the weather changed it; an entry
  * is filled in the first time the weather touches that thing.
@@ -1949,6 +1966,57 @@ function applyWeatherToScene() {
   applySunIntensity()
 }
 
+/**
+ * Builds the spillway discharge once the water and the concrete of the
+ * spillway are both in the scene. `anyway` builds it without the concrete,
+ * for when that never loaded.
+ */
+function ensureSpillway(anyway = false) {
+  if (spillway || !scene || !reservoirWater) return
+  const strip = reservoirWater.meshes.find((mesh) => mesh.name === SPILLWAY_WATER_NAME)
+  if (!strip) return
+  const structure = scene.getObjectByName(SPILLWAY_STRUCTURE_NAME) ?? null
+  if (!structure && !anyway) return
+  spillway = createSpillwayDischarge(strip, structure, { renderOrder: WATER_RENDER_ORDER + 3 })
+  if (spillway) scene.add(spillway.object)
+}
+
+/** A place to watch the discharge from: downstream of the lip, off to one side, looking back up the chute. */
+function spillwayView(): { position: THREE.Vector3; target: THREE.Vector3 } | null {
+  if (!spillway) return null
+  const { lip, direction, across } = spillway.layout
+  return {
+    position: lip.center
+      .clone()
+      .addScaledVector(direction, 105)
+      .addScaledVector(across, -60)
+      .add(new THREE.Vector3(0, 42, 0)),
+    target: lip.center.clone().addScaledVector(direction, 12).add(new THREE.Vector3(0, 4, 0))
+  }
+}
+
+/** Whether the lip of the spillway is in the picture and near enough to see what happens there. */
+function spillwayInView(): boolean {
+  if (!spillway || !camera) return false
+  const lip = spillway.layout.lip.center
+  if (camera.position.distanceTo(lip) > 700) return false
+  const ndc = lip.clone().project(camera)
+  return Math.abs(ndc.x) < 0.8 && Math.abs(ndc.y) < 0.8 && ndc.z > -1 && ndc.z < 1
+}
+
+function setSpillwayOpen(value: boolean, immediate = false) {
+  ensureSpillway(true)
+  if (!spillway) return
+  spillwayOpen.value = value
+  if (immediate) spillway.settle(value)
+  else spillway.open = value
+  // Opening the gate somewhere the camera cannot see would look like nothing happened.
+  if (value && !immediate && !spillwayInView()) {
+    const view = spillwayView()
+    if (view) void animateCameraToView(view, 2.6)
+  }
+}
+
 function setNightMode(value: boolean) {
   if (value === nightMode.value) return
   nightMode.value = value
@@ -3300,7 +3368,8 @@ async function loadAllModels() {
         rippleMaps: [waterNormalMap0, waterNormalMap1],
         skyCover: cloudMirror.sample,
         renderOrder: WATER_RENDER_ORDER,
-        reversedDepth: renderer?.reversedDepthBuffer === true
+        reversedDepth: renderer?.reversedDepthBuffer === true,
+        rushStrips: { [SPILLWAY_WATER_NAME]: SPILLWAY_WATER_RUSH }
       })
       snapshotModelMaterials(model, url, modelNameFromUrl(url))
       bindCloudMirrorToWater()
@@ -3337,6 +3406,7 @@ async function loadAllModels() {
       }
     }
     modelGroup!.add(model)
+    ensureSpillway()
     // Both need their final place in the scene, and either can load first.
     if (/SM_MS_DaBa/i.test(url)) {
       model.updateWorldMatrix(true, true)
@@ -3643,6 +3713,8 @@ async function initScene() {
         get collision() { return terrainCollision },
         get night() { return nightLights },
         setNight: (value: boolean) => setNightMode(value),
+        setSpill: (value: boolean, immediate = false) => setSpillwayOpen(value, immediate),
+        get spillway() { return spillway },
         get weather() { return weather },
         setWeather: (kind: WeatherKind, immediate = false) => setWeather(kind, immediate),
         THREE,
@@ -3711,6 +3783,22 @@ async function initScene() {
               renderer.domElement.clientHeight
             )
             applyWeatherToScene()
+          }
+          if (spillway) {
+            const daylight = Number(heightFog?.params.daylight.value ?? 1)
+            spillwayLight
+              .copy(SPILLWAY_NIGHT_LIGHT)
+              .lerp(SPILLWAY_DAY_LIGHT, daylight)
+              .multiplyScalar(THREE.MathUtils.lerp(SPILLWAY_OVERCAST_LIGHT, 1, weatherSun))
+            spillway.setLight(spillwayLight)
+            spillway.setGlow(
+              spillwayLight
+                .copy(SPILLWAY_NIGHT_GLOW)
+                .multiplyScalar(
+                  Number(weatherState.night.value) * (1 - 0.55 * Number(weatherState.skyMist.value))
+                )
+            )
+            spillway.update(dt, camera, renderer.domElement.clientHeight)
           }
           if (dxTerrainGrade) {
             // Tree shadows on the ground fade with the sun under cloud.
@@ -3795,6 +3883,11 @@ onBeforeUnmount(() => {
     disposeObjectResources(ground)
   }
 
+  if (spillway) {
+    spillway.dispose()
+    spillway = null
+    spillwayOpen.value = false
+  }
   if (reservoirWater) {
     reservoirWater.dispose()
     reservoirWater = null
@@ -3984,6 +4077,15 @@ onBeforeUnmount(() => {
     >
       {{ nightMode ? '切到白天' : '切到夜景' }}
     </button>
+    <button
+      v-if="!loading && !errorMessage && !sceneLoading && !introFlying"
+      type="button"
+      class="debug-toggle spill-toggle"
+      :class="{ on: spillwayOpen }"
+      @click="setSpillwayOpen(!spillwayOpen)"
+    >
+      {{ spillwayOpen ? '关闸停止泄洪' : '开闸泄洪' }}
+    </button>
     <div
       v-if="!loading && !errorMessage && !sceneLoading && !introFlying"
       class="weather-bar"
@@ -4105,6 +4207,15 @@ onBeforeUnmount(() => {
 
 .night-toggle {
   right: 104px;
+}
+
+.spill-toggle {
+  bottom: 52px;
+}
+
+.spill-toggle.on {
+  border-color: rgba(158, 208, 255, 0.8);
+  background: rgba(40, 84, 130, 0.82);
 }
 
 .weather-bar {

@@ -94,6 +94,11 @@ export interface ReservoirWaterOptions {
   skyCover?: (direction: unknown) => unknown
   renderOrder?: number
   /**
+   * Strips that run faster than the rest, by the name of their mesh: how many
+   * times the common speed. A spillway chute is one.
+   */
+  rushStrips?: Record<string, number>
+  /**
    * The renderer uses a reversed depth buffer. Its depth is 32-bit float, and
    * the copy of it the water reads must have the same format or the copy is
    * skipped and the water reads "far" everywhere.
@@ -591,6 +596,21 @@ function readCrossSections(mesh: THREE.Mesh, toRoot: THREE.Matrix4): CrossSectio
 }
 
 /**
+ * The `pool` attribute: x is 1 on the level pool behind the dam and 0 on the
+ * strips; y is how many times the common speed the strip runs at (see
+ * `rushStrips`). The two share one attribute because a pipeline takes no more
+ * than eight vertex buffers, and the water already uses that many.
+ */
+function poolAttribute(pools: Float32Array): THREE.BufferAttribute {
+  const packed = new Float32Array(pools.length * 2)
+  for (let i = 0; i < pools.length; i++) {
+    packed[i * 2] = pools[i]
+    packed[i * 2 + 1] = 1
+  }
+  return new THREE.BufferAttribute(packed, 2)
+}
+
+/**
  * Rebuilds a strip as a grid of closely spaced cross-sections on smooth bank
  * curves. The source quads are up to 350 m wide and 200 m long, and texture
  * coordinates interpolated across those bend visibly at every diagonal.
@@ -703,7 +723,7 @@ function buildStreamGeometry(sections: CrossSection[]): THREE.BufferGeometry {
   geometry.setAttribute('bank', new THREE.BufferAttribute(banks, 1))
   geometry.setAttribute('channelWidth', new THREE.BufferAttribute(channelWidths, 1))
   geometry.setAttribute('flowTravel', new THREE.BufferAttribute(flowTravels, 1))
-  geometry.setAttribute('pool', new THREE.BufferAttribute(pools, 1))
+  geometry.setAttribute('pool', poolAttribute(pools))
   geometry.setIndex(indices)
   geometry.computeVertexNormals()
   geometry.computeBoundingBox()
@@ -743,6 +763,8 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
 
   const stream: ShaderNode = attribute('stream', 'vec2')
   const bank: ShaderNode = attribute('bank', 'float')
+  // See `poolAttribute`.
+  const poolAndRush: ShaderNode = attribute('pool', 'vec2')
   const flowWorld: ShaderNode = varying(modelWorldMatrix.mul(vec4(attribute('flowDir', 'vec3'), 0)).xyz)
 
   const turn = (vector: ShaderNode, radians: number): ShaderNode => {
@@ -762,10 +784,11 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   const speedByWidth = uniform(1)
   /** 0: the water colour. 1: lighter where the strip is narrower. */
   const colorByWidth = uniform(1)
-  const alongAt = (speedScale: number) => {
+  const alongAt = (speedScale: number): ShaderNode => {
     const carried = attribute('flowTravel', 'float').div(max(widthRef, float(1)))
     const along = mix(stream.y, carried, speedByWidth)
-    return along.sub(flowTime.mul(speedScale))
+    const rush: ShaderNode = poolAndRush.y
+    return along.sub(flowTime.mul(speedScale).mul(rush))
   }
 
   /** Slope of the ripples, as x across and y along the channel. */
@@ -809,7 +832,7 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   const overBed = (): ShaderNode => smoothstep(BED_CLIP_FAR, BED_CLIP_NEAR, waterPath())
 
   // 1 on the level pool behind the dam (see `setDam`), 0 on the strips.
-  const onPool: ShaderNode = attribute('pool', 'float')
+  const onPool: ShaderNode = poolAndRush.x
   /** 1 paints the pool by depth class. */
   const depthTint = uniform(0)
 
@@ -1253,6 +1276,11 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
 
     const mesh = new THREE.Mesh(geometry, material)
     mesh.name = strip.parent?.name || strip.name
+    const rush = options.rushStrips?.[mesh.name]
+    if (rush !== undefined) {
+      const pool = geometry.getAttribute('pool')
+      for (let i = 0; i < pool.count; i++) pool.setY(i, rush)
+    }
     mesh.raycast = acceleratedRaycast
     mesh.renderOrder = waterOrder
     mesh.castShadow = false
@@ -1422,7 +1450,7 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     geometry.setAttribute('bank', new THREE.BufferAttribute(banks, 1))
     geometry.setAttribute('channelWidth', new THREE.BufferAttribute(channelWidths, 1))
     geometry.setAttribute('flowTravel', new THREE.BufferAttribute(flowTravels, 1))
-    geometry.setAttribute('pool', new THREE.BufferAttribute(pools, 1))
+    geometry.setAttribute('pool', poolAttribute(pools))
     geometry.setIndex(indices)
     geometry.computeVertexNormals()
     geometry.computeBoundingBox()

@@ -1,0 +1,149 @@
+import * as THREE from 'three/webgpu'
+import { createSpillwayFlow, type SpillwayFlowHandle } from './SpillwayFlow'
+import {
+  SPILLWAY_IDLE,
+  SPILLWAY_IDLE_SPEED,
+  buildSpillwayLayout,
+  createSpillwayState,
+  jetFlightSeconds,
+  spillwaySpeed,
+  type SpillwayLayout,
+  type SpillwayState
+} from './SpillwayLayout'
+import { createSpillwaySpray, type SpillwaySprayHandle } from './SpillwaySpray'
+
+/**
+ * The spillway discharging: the gate opens, a surge runs down the chute, the
+ * lip throws it into the air, and spray and mist rise where it lands. With the
+ * gate shut a thin sheet of water still runs down the chute.
+ */
+export interface SpillwayDischargeHandle {
+  /** Everything drawn; add to the scene root (it is in world coordinates). */
+  readonly object: THREE.Object3D
+  readonly layout: SpillwayLayout
+  /** Whether the gate is open or opening. Set it to open or shut the gate. */
+  open: boolean
+  /** How far the gate is open now: 0 shut → 1 fully open. */
+  readonly gate: number
+  /** Opens or shuts the gate at once, with the flow already settled. */
+  settle: (open: boolean) => void
+  /**
+   * Radiance of a white matt surface in the open now, for the spray and mist,
+   * which the scene's lights do not reach.
+   */
+  setLight: (color: THREE.Color) => void
+  /** Radiance the moon and the night sky add to a white matt surface; black by day. */
+  setGlow: (color: THREE.Color) => void
+  /** Once a frame. `heightPx` is the height of the picture in pixels. */
+  update: (dt: number, camera: THREE.PerspectiveCamera, heightPx: number) => void
+  dispose: () => void
+}
+
+/** Seconds the gate takes to open fully, and to shut. */
+const GATE_OPEN_SECONDS = 5
+const GATE_SHUT_SECONDS = 9
+/** Discharge (0..1) at which the lip starts to throw a jet, and at which the jet is full. */
+const JET_START_DISCHARGE = 0.3
+const JET_FULL_DISCHARGE = 0.85
+/** Seconds the jet takes to follow the water arriving at the lip. */
+const JET_EASE_SECONDS = 1.3
+/** `front` once the flow is established everywhere. */
+const FRONT_ESTABLISHED = 1e6
+/** Metres past the end of the strip the surge runs before it counts as established. */
+const FRONT_RUN_OUT = 30
+
+export function createSpillwayDischarge(
+  strip: THREE.Mesh,
+  structure: THREE.Object3D | null,
+  options: { renderOrder: number }
+): SpillwayDischargeHandle | null {
+  const layout = buildSpillwayLayout(strip, structure)
+  if (!layout) return null
+
+  const state: SpillwayState = createSpillwayState()
+  const flow: SpillwayFlowHandle = createSpillwayFlow(layout, state, { renderOrder: options.renderOrder })
+  const spray: SpillwaySprayHandle = createSpillwaySpray(layout, state, {
+    renderOrder: options.renderOrder + 2
+  })
+  const object = new THREE.Group()
+  object.name = 'SpillwayDischarge'
+  object.add(flow.object, spray.object)
+
+  const stripEnd = layout.tail[layout.tail.length - 1].along
+  let open = false
+  let gate = 0
+  let front = FRONT_ESTABLISHED
+  let jet = 0
+  let flightFor = -1
+
+  const dischargeNow = () => THREE.MathUtils.lerp(SPILLWAY_IDLE, 1, THREE.MathUtils.smoothstep(gate, 0, 1))
+  const jetWanted = (discharge: number) =>
+    front > layout.lip.along
+      ? THREE.MathUtils.smoothstep(discharge, JET_START_DISCHARGE, JET_FULL_DISCHARGE)
+      : 0
+  const write = () => {
+    const discharge = dischargeNow()
+    state.discharge.value = discharge
+    state.front.value = front
+    state.jet.value = jet
+    // The flight changes with the jet's strength; working it out again every
+    // frame of an opening is wasted on steps too small to see.
+    if (Math.abs(jet - flightFor) > 0.004) {
+      flightFor = jet
+      state.flight.value = jetFlightSeconds(layout, jet)
+    }
+  }
+  write()
+
+  return {
+    object,
+    layout,
+    get open() {
+      return open
+    },
+    set open(value: boolean) {
+      if (value === open) return
+      open = value
+      // A gate that was fully shut sends a new surge down the chute; one that
+      // is opened again while still running does not.
+      if (open && gate <= 0) front = 0
+    },
+    get gate() {
+      return gate
+    },
+    settle(value) {
+      open = value
+      gate = value ? 1 : 0
+      front = FRONT_ESTABLISHED
+      jet = jetWanted(dischargeNow())
+      write()
+    },
+    setLight(color) {
+      ;(state.light.value as THREE.Color).copy(color)
+    },
+    setGlow(color) {
+      ;(state.glow.value as THREE.Color).copy(color)
+    },
+    update(dt, camera, heightPx) {
+      state.time.value = Number(state.time.value) + dt
+      gate = THREE.MathUtils.clamp(gate + (open ? dt / GATE_OPEN_SECONDS : -dt / GATE_SHUT_SECONDS), 0, 1)
+      const discharge = dischargeNow()
+      if (front < FRONT_ESTABLISHED) {
+        // The surge travels with the water behind it.
+        const share = THREE.MathUtils.lerp(SPILLWAY_IDLE_SPEED, 1, discharge)
+        front += spillwaySpeed(layout, front) * share * dt
+        if (front > stripEnd + FRONT_RUN_OUT) front = FRONT_ESTABLISHED
+      }
+      const wanted = jetWanted(discharge)
+      jet += (wanted - jet) * (1 - Math.exp(-dt / JET_EASE_SECONDS))
+      if (Math.abs(wanted - jet) < 1e-3) jet = wanted
+      write()
+      spray.update(dt, camera, heightPx)
+    },
+    dispose() {
+      flow.dispose()
+      spray.dispose()
+      object.removeFromParent()
+    }
+  }
+}
