@@ -34,6 +34,7 @@ import {
 } from '../lib/NightLights'
 import { createNightSky } from '../lib/NightSky'
 import { collectPavements } from '../lib/RoadHighlight'
+import { WEATHER_KINDS, createWeather, type WeatherHandle, type WeatherKind } from '../lib/Weather'
 import { SunGlareNode } from '../lib/SunGlareNode'
 import { createBacklightVeil, type BacklightVeilHandle } from '../lib/BacklightVeil'
 import { createCloudMirror, type CloudMirrorHandle } from '../lib/CloudMirror'
@@ -151,6 +152,7 @@ const waterRising = ref(false)
 const waterDepthShown = ref(true)
 /** Whether the scene is switched to its night view. */
 const nightMode = ref(false)
+const weatherKind = ref<WeatherKind>('clear')
 
 const statsFps = ref('0')
 const statsFrameMs = ref('0.0')
@@ -272,6 +274,23 @@ let roadHighlight: RoadHighlightHandle | null = null
 /** Lamps and floodlight after dark. */
 let nightLights: NightLightsHandle | null = null
 let nightSky: ReturnType<typeof createNightSky> | null = null
+let weather: WeatherHandle | null = null
+/**
+ * What the weather changes, as it was before the weather changed it; an entry
+ * is filled in the first time the weather touches that thing.
+ */
+let weatherBase: {
+  coverage?: number
+  cloudBrightness?: number
+  cloudWind?: THREE.Vector3
+  environment?: number
+  ripple?: number
+} = {}
+let weatherTouched = false
+/** Share of direct sunlight the weather lets through. */
+let weatherSun = 1
+/** Sway of the leaves in a gale, in metres at the tip of a sprig. */
+const TREE_GALE_SWAY = 0.32
 /** Moonlight: a dim sky fill and a dim direction, so the land keeps its shape at night. */
 let nightFill: THREE.HemisphereLight | null = null
 let moonLight: THREE.DirectionalLight | null = null
@@ -1123,6 +1142,7 @@ function buildCurrentSceneConfig(): SceneConfig {
       collision: cameraCollision.enabled,
       collisionClearance: cameraCollision.clearance
     },
+    weather: { kind: weatherKind.value },
     night: {
       lights: nightLighting.enabled,
       lightIntensity: nightLighting.intensity
@@ -1226,6 +1246,9 @@ function applyCameraConfigFromScene(cfg: SceneConfig) {
 function applySceneConfig(cfg: SceneConfig) {
   applyCameraConfigFromScene(cfg)
 
+  if (cfg.weather?.kind && WEATHER_KINDS.some((item) => item.id === cfg.weather?.kind)) {
+    setWeather(cfg.weather.kind, true)
+  }
   if (cfg.night) {
     if (typeof cfg.night.lights === 'boolean') nightLighting.enabled = cfg.night.lights
     if (typeof cfg.night.lightIntensity === 'number' && cfg.night.lightIntensity >= 0) {
@@ -1842,6 +1865,74 @@ function buildNightLamps() {
   console.info(`夜景灯光：${lamps.length} 处光源`)
 }
 
+function setWeather(kind: WeatherKind, immediate = false) {
+  weatherKind.value = kind
+  if (!weather) return
+  weather.kind = kind
+  if (immediate) weather.settle()
+}
+
+/** Puts back everything the weather changed. */
+function restoreWeatherBase() {
+  if (volumeCloud) {
+    if (weatherBase.coverage !== undefined) volumeCloud.params.coverage.value = weatherBase.coverage
+    if (weatherBase.cloudBrightness !== undefined) {
+      volumeCloud.params.brightness.value = weatherBase.cloudBrightness
+    }
+    if (weatherBase.cloudWind) volumeCloud.wind.copy(weatherBase.cloudWind)
+  }
+  if (scene && weatherBase.environment !== undefined) {
+    scene.environmentIntensity = weatherBase.environment
+  }
+  if (reservoirWater && weatherBase.ripple !== undefined) {
+    reservoirWater.params.rippleStrength.value = weatherBase.ripple
+  }
+  treeScatter?.setWindStrength(treeOptions.windStrength)
+  treeScatter?.setWindFrequency(treeOptions.windFrequency)
+  weatherBase = {}
+  weatherTouched = false
+  weatherSun = 1
+  applySunIntensity()
+}
+
+/**
+ * Carries the weather's amounts over to what the scene owns: the clouds, the
+ * sun and sky light, the trees and the water.
+ */
+function applyWeatherToScene() {
+  if (!weather) return
+  if (!weather.active) {
+    if (weatherTouched) restoreWeatherBase()
+    return
+  }
+  weatherTouched = true
+  const amounts = weather.amounts
+  if (volumeCloud) {
+    weatherBase.coverage ??= Number(volumeCloud.params.coverage.value)
+    weatherBase.cloudBrightness ??= Number(volumeCloud.params.brightness.value)
+    weatherBase.cloudWind ??= volumeCloud.wind.clone()
+    volumeCloud.params.coverage.value = THREE.MathUtils.lerp(
+      weatherBase.coverage,
+      Math.max(weatherBase.coverage, 1),
+      amounts.overcast
+    )
+    volumeCloud.params.brightness.value = weatherBase.cloudBrightness * amounts.cloudLight
+    volumeCloud.wind.copy(weatherBase.cloudWind).multiplyScalar(1 + amounts.wind * 9)
+  }
+  if (scene) {
+    weatherBase.environment ??= scene.environmentIntensity
+    scene.environmentIntensity = weatherBase.environment * amounts.sky
+  }
+  if (reservoirWater) {
+    weatherBase.ripple ??= Number(reservoirWater.params.rippleStrength.value)
+    reservoirWater.params.rippleStrength.value = weatherBase.ripple * amounts.ripple
+  }
+  treeScatter?.setWindStrength(Math.max(treeOptions.windStrength, amounts.wind * TREE_GALE_SWAY))
+  treeScatter?.setWindFrequency(Math.max(treeOptions.windFrequency, 0.6 + amounts.wind * 1.4))
+  weatherSun = amounts.sun
+  applySunIntensity()
+}
+
 function setNightMode(value: boolean) {
   if (value === nightMode.value) return
   nightMode.value = value
@@ -1865,9 +1956,12 @@ function applySunIntensity() {
   if (nightSky) nightSky.amount.value = night
   if (nightFill) nightFill.intensity = night * NIGHT_FILL_INTENSITY
   if (moonLight) moonLight.intensity = night * MOON_LIGHT_INTENSITY
-  nightLights?.setOn(1 - THREE.MathUtils.smoothstep(sinElevation, -0.03, 0.06))
+  const lampsOn = 1 - THREE.MathUtils.smoothstep(sinElevation, -0.03, 0.06)
+  nightLights?.setOn(lampsOn)
+  // The road highlight comes on with the lamps and is off by day.
+  roadHighlight?.setNight(lampsOn)
   atmosphereLight.intensity =
-    sunIntensity * THREE.MathUtils.smoothstep(sinElevation, SUN_CUTOFF_SIN_ELEVATION, 0)
+    sunIntensity * weatherSun * THREE.MathUtils.smoothstep(sinElevation, SUN_CUTOFF_SIN_ELEVATION, 0)
   if (heightFog) {
     worldFromECEF.copy(atmosphereContext.matrixWorldToECEF.value as THREE.Matrix4).invert()
     sunDirectionWorld
@@ -1890,9 +1984,12 @@ function applySunIntensity() {
     // Fog colour follows the daylight: full by ~10° elevation, gone after dusk.
     heightFog.params.daylight.value = THREE.MathUtils.smoothstep(sinElevation, -0.05, 0.18)
     // Canopy: warm translucency toward the sun and a little sky fill in shadow.
-    const day = heightFog.params.daylight.value as number
+    // Under cloud there is no sun to shine through the leaves or glint off them.
+    const day = (heightFog.params.daylight.value as number) * weatherSun
     setLeafBacklight(sunDirectionWorld, leafBacklightColor.setRGB(0.16, 0.13, 0.08).multiplyScalar(day))
-    setLeafSkyFill(leafFillColor.setRGB(0.075, 0.09, 0.11).multiplyScalar(day))
+    setLeafSkyFill(
+      leafFillColor.setRGB(0.075, 0.09, 0.11).multiplyScalar(heightFog.params.daylight.value as number)
+    )
     setLeafSkySheen(leafSheenColor.copy(LEAF_SHEEN).multiplyScalar(day))
   }
 }
@@ -2473,6 +2570,15 @@ function setupDebugPanel() {
       setNightMode(value)
     })
   atmosphereFolder
+    .add(
+      weatherKind,
+      'value',
+      Object.fromEntries(WEATHER_KINDS.map((item) => [item.label, item.id]))
+    )
+    .name('天气')
+    .listen()
+    .onChange((value: WeatherKind) => setWeather(value))
+  atmosphereFolder
     .add(nightLighting, 'enabled')
     .name('夜间灯光')
     .onChange(() => applyNightLighting())
@@ -2782,7 +2888,7 @@ function setupDebugPanel() {
       bloomRadius: Number(roadBloom?.radius.value ?? 0.42)
     }
     const roadFolder = gui.addFolder('道路')
-    roadFolder.add(roadParams, 'enabled').name('高亮闪烁').onChange((value: boolean) => {
+    roadFolder.add(roadParams, 'enabled').name('夜间高亮').onChange((value: boolean) => {
       highlight.setEnabled(value)
     })
     roadFolder.addColor(roadParams, 'coreColor').name('中线色').onChange((value: string) => {
@@ -3171,6 +3277,7 @@ async function loadAllModels() {
         roadHighlight.setRimColor(ROAD_RIM_COLOR)
         roadHighlight.setIntensity(ROAD_INTENSITY)
         roadHighlight.setSpeed(ROAD_SPEED)
+        applySunIntensity()
       }
       if (/SM_MS_BT/i.test(url)) {
         towerReveal?.dispose()
@@ -3428,9 +3535,17 @@ async function initScene() {
     // volumetric clouds that were already drawn there.
     nightLights = createNightLights()
     scene.add(nightLights.object)
+    weather = createWeather({ reversedDepth: renderer.reversedDepthBuffer === true })
+    weather.kind = weatherKind.value
+    weather.settle()
+    scene.add(weather.object)
     aerialNode = aerialPerspective(
-      nightLights.apply(
-        scenePass.getTextureNode('output'),
+      weather.applySurface(
+        nightLights.apply(
+          scenePass.getTextureNode('output'),
+          scenePass.getTextureNode('depth'),
+          scenePass.getTextureNode('diffuseColor')
+        ),
         scenePass.getTextureNode('depth'),
         scenePass.getTextureNode('diffuseColor')
       ) as never,
@@ -3460,6 +3575,8 @@ async function initScene() {
     } else {
       hazedNode = aerialNode
     }
+    // Mist goes over everything, the sky and the clouds included.
+    hazedNode = weather.applyMist(hazedNode, scenePass.getTextureNode('depth'))
     sceneBloom = bloom(hazedNode as never, SCENE_BLOOM_STRENGTH, 0.65, SCENE_BLOOM_THRESHOLD)
     sceneBloom.smoothWidth.value = 0.15
     // Ghosts, halo, bloom and spikes around the sun and other bright spots.
@@ -3485,6 +3602,8 @@ async function initScene() {
         get collision() { return terrainCollision },
         get night() { return nightLights },
         setNight: (value: boolean) => setNightMode(value),
+        get weather() { return weather },
+        setWeather: (kind: WeatherKind, immediate = false) => setWeather(kind, immediate),
         THREE,
         TSL,
         LEAF_SHEEN,
@@ -3543,9 +3662,21 @@ async function initScene() {
           if (cloudScreen) cloudScreen.update()
           if (backlightVeil) backlightVeil.update(camera, dt)
           if (treeScatter) treeScatter.update(camera, now / 1000)
+          if (weather) {
+            weather.update(
+              dt,
+              camera,
+              Number(heightFog?.params.daylight.value ?? 1),
+              renderer.domElement.clientHeight
+            )
+            applyWeatherToScene()
+          }
           if (dxTerrainGrade) {
+            // Tree shadows on the ground fade with the sun under cloud.
             dxTerrainGrade.treeShade.strength.value =
-              treeShadeMask && treeScatter?.group.visible ? TREE_SHADE_STRENGTH : 0
+              treeShadeMask && treeScatter?.group.visible
+                ? TREE_SHADE_STRENGTH * (0.2 + 0.8 * weatherSun)
+                : 0
           }
           if (camera && controls && renderer.domElement) {
             roadHighlight?.update(now / 1000, {
@@ -3631,6 +3762,11 @@ onBeforeUnmount(() => {
     terrainCollision = null
     nightLights?.dispose()
     nightLights = null
+    weather?.dispose()
+    weather = null
+    weatherBase = {}
+    weatherTouched = false
+    weatherSun = 1
     nightSky = null
     nightFill = null
     moonLight = null
@@ -3807,6 +3943,21 @@ onBeforeUnmount(() => {
     >
       {{ nightMode ? '切到白天' : '切到夜景' }}
     </button>
+    <div
+      v-if="!loading && !errorMessage && !sceneLoading && !introFlying"
+      class="weather-bar"
+    >
+      <span class="weather-label">天气</span>
+      <button
+        v-for="item in WEATHER_KINDS"
+        :key="item.id"
+        type="button"
+        :class="{ on: weatherKind === item.id }"
+        @click="setWeather(item.id)"
+      >
+        {{ item.label }}
+      </button>
+    </div>
     <div v-if="showDebugUi && !loading && !errorMessage && !sceneLoading && !introFlying" class="status-panel">
       <div class="status-text">{{ progressText }}</div>
       <div v-if="failedModels.length" class="status-error">
@@ -3913,6 +4064,41 @@ onBeforeUnmount(() => {
 
 .night-toggle {
   right: 104px;
+}
+
+.weather-bar {
+  position: absolute;
+  right: 192px;
+  bottom: 16px;
+  z-index: 21;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 4px 3px 10px;
+  border: 1px solid rgba(158, 208, 255, 0.35);
+  border-radius: 4px;
+  background: rgba(17, 19, 24, 0.72);
+  color: #f5f7fa;
+  font: 13px 'Noto Sans SC', sans-serif;
+}
+
+.weather-label {
+  margin-right: 6px;
+  opacity: 0.7;
+}
+
+.weather-bar button {
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.weather-bar button.on {
+  background: rgba(158, 208, 255, 0.28);
 }
 
 .boot-overlay {

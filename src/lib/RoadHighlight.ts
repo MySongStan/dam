@@ -23,6 +23,11 @@ export interface RoadHighlightHandle {
     view?: { distance: number; fovDeg: number; heightPx: number } | null
   ) => void
   setEnabled: (value: boolean) => void
+  /**
+   * How far into the night it is, 0 by day → 1 after dark. The roads are
+   * highlighted only after dark: by day the highlight is not drawn at all.
+   */
+  setNight: (amount: number) => void
   setCoreColor: (hex: string) => void
   setRimColor: (hex: string) => void
   setIntensity: (value: number) => void
@@ -63,6 +68,8 @@ export function collectPavements(root: THREE.Object3D): THREE.Mesh[] {
 export function attachRoadHighlight(root: THREE.Object3D): RoadHighlightHandle {
   const elapsed = uniform(0)
   const enabled = uniform(1)
+  const night = uniform(0)
+  let wanted = true
   const intensity = uniform(1)
   const speed = uniform(0.7)
   const coreColor = uniform(new THREE.Color(0xffc21a))
@@ -81,9 +88,10 @@ export function attachRoadHighlight(root: THREE.Object3D): RoadHighlightHandle {
     .mul(flash)
     .mul(intensity)
     .mul(enabled)
+    .mul(night)
     .mul(dry)
   const beautyRgb = coreColor.mul(BEAUTY_SCALE)
-  const opacity = float(0.08).mul(flash).mul(enabled).mul(dry)
+  const opacity = float(0.08).mul(flash).mul(enabled).mul(night).mul(dry)
 
   const material = new THREE.MeshBasicNodeMaterial()
   material.name = 'RoadHighlight'
@@ -116,6 +124,8 @@ export function attachRoadHighlight(root: THREE.Object3D): RoadHighlightHandle {
     // Local +Z is world up. 0.008 * scale 100 is about 0.8 metres, enough to clear the asphalt.
     overlay.position.z = 0.008
     mesh.add(overlay)
+    // Off until `setNight` says it is dark.
+    overlay.visible = false
     overlays.push(overlay)
   }
 
@@ -127,8 +137,15 @@ export function attachRoadHighlight(root: THREE.Object3D): RoadHighlightHandle {
       elapsed.value = elapsedSeconds
     },
     setEnabled(value: boolean) {
+      wanted = value
       enabled.value = value ? 1 : 0
-      for (const overlay of overlays) overlay.visible = value
+      const shown = wanted && (night.value as number) > 0
+      for (const overlay of overlays) overlay.visible = shown
+    },
+    setNight(amount: number) {
+      night.value = Math.min(Math.max(amount, 0), 1)
+      const shown = wanted && amount > 0
+      for (const overlay of overlays) overlay.visible = shown
     },
     setCoreColor(hex: string) {
       coreColor.value.set(hex)

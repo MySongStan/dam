@@ -21,6 +21,10 @@ export interface SceneConfig {
     /** Metres the camera is kept above the ground. */
     collisionClearance?: number
   }
+  weather?: {
+    /** 'clear' | 'rain' | 'snow' | 'fog' | 'wind' */
+    kind?: 'clear' | 'rain' | 'snow' | 'fog' | 'wind'
+  }
   night?: {
     /** Street lamps, dam lamps and floodlight after dark. */
     lights?: boolean
