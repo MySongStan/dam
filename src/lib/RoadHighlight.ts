@@ -1,5 +1,6 @@
 import * as THREE from 'three/webgpu'
 import { float, mix, mrt, oscSine, positionWorld, uniform, vec4 } from 'three/tsl'
+import { floodSubmerged } from './ReservoirFlood'
 
 /**
  * Selective bloom of the whole SM_DaoLu pavement mesh. Every asphalt fragment
@@ -55,6 +56,8 @@ export function attachRoadHighlight(root: THREE.Object3D): RoadHighlightHandle {
   const coreColor = uniform(new THREE.Color(0xffc21a))
   const rimColor = uniform(new THREE.Color(0xff2a12))
 
+  // A road the raised reservoir has covered does not glow through the water.
+  const dry = float(1).sub(floodSubmerged(positionWorld))
   const phase = positionWorld.x.add(positionWorld.z).mul(0.00035)
   const pulse = oscSine(elapsed.mul(speed).add(phase))
   const flash = mix(float(0.65), float(1), pulse)
@@ -66,8 +69,9 @@ export function attachRoadHighlight(root: THREE.Object3D): RoadHighlightHandle {
     .mul(flash)
     .mul(intensity)
     .mul(enabled)
+    .mul(dry)
   const beautyRgb = coreColor.mul(BEAUTY_SCALE)
-  const opacity = float(0.08).mul(flash).mul(enabled)
+  const opacity = float(0.08).mul(flash).mul(enabled).mul(dry)
 
   const material = new THREE.MeshBasicNodeMaterial()
   material.name = 'RoadHighlight'

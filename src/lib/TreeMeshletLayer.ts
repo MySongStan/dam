@@ -18,6 +18,8 @@ import {
 import { thinFoliagePlacements, type FoliagePlacement } from './FoliagePoints'
 import {
   applySeasonLeafColor,
+  measureLeafLuminance,
+  setSeasonLeafMeanLuminance,
   isEvergreenPreset,
   readLeafMeanLuminance,
   setSeasonLeafTint
@@ -310,10 +312,15 @@ function makeLeafMaterial(
     return mix(float(0.3), float(0.12), smoothstep(350, 1100, distance))
   })()
 
+  // material.color multiplies the map before the season colour sees it.
+  const liftLuminance = 0.2126 * leafLift.r + 0.7152 * leafLift.g + 0.0722 * leafLift.b
+  const measured = measureLeafLuminance(material.map)
+  // The map's image may not have arrived yet; `syncLeafLuminance` retries.
+  if (measured === null) material.userData.leafLuminancePending = liftLuminance
   applySeasonLeafColor(material, {
     evergreen: opts.evergreen,
     leafTint: new THREE.Color(0xffffff),
-    meanLuminance: readLeafMeanLuminance(src),
+    meanLuminance: measured !== null ? measured * liftLuminance : readLeafMeanLuminance(src),
     variation: attribute<'vec2'>(TREE_VARIATION_ATTRIBUTE, 'vec2'),
     sheen: true,
     crown: opts.crown
@@ -330,6 +337,16 @@ function makeLeafMaterial(
   }
   material.userData.uniforms = uniforms
   return { material, uniforms }
+}
+
+/** Late correction of the mean map luminance, for maps that load after the material is built. */
+function syncLeafLuminance(material: THREE.MeshLambertNodeMaterial) {
+  const lift = material.userData.leafLuminancePending as number | undefined
+  if (lift === undefined) return
+  const measured = measureLeafLuminance(material.map)
+  if (measured === null) return
+  setSeasonLeafMeanLuminance(material, measured * lift)
+  delete material.userData.leafLuminancePending
 }
 
 /**
@@ -390,6 +407,12 @@ function trimLeafCards(geometry: THREE.BufferGeometry, span: [number, number] | 
 const CROWN_NORMAL_Y_SQUASH = 0.55
 /** Share of the original card normal kept, so a crown does not shade as a smooth ball. */
 const CROWN_NORMAL_CARD_SHARE = 0.25
+/**
+ * Upward lean added to every crown normal. Needles scatter light through the
+ * crown, so its far side is not black; leaning the normals up wraps the sun
+ * around the crown and lets the sky light all of it.
+ */
+const CROWN_NORMAL_UP_BIAS = 0.25
 
 /**
  * Replace the per-card normals with normals pointing away from the crown
@@ -411,6 +434,8 @@ function bakeCrownNormals(geometry: THREE.BufferGeometry, centre: THREE.Vector3)
     card.fromBufferAttribute(normal, i)
     if (card.dot(out) < 0) card.negate()
     out.lerp(card, CROWN_NORMAL_CARD_SHARE).normalize()
+    out.y += CROWN_NORMAL_UP_BIAS
+    out.normalize()
     normal.setXYZ(i, out.x, out.y, out.z)
   }
   normal.needsUpdate = true
@@ -919,6 +944,8 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     update(camera, elapsedSeconds) {
       for (const batch of batches) {
         batch.leafNearUniforms.uTime.value = elapsedSeconds
+        syncLeafLuminance(batch.leafNearMaterial)
+        syncLeafLuminance(batch.leafFarMaterial)
       }
       assignLeafLod(camera)
     },

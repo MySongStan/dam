@@ -18,7 +18,7 @@ import {
   positionWorld,
   pow,
   screenCoordinate,
-  sin,
+  select,
   smoothstep,
   texture,
   texture3D,
@@ -71,9 +71,18 @@ export interface VolumeCloudLayerHandle {
    * A second material for the same clouds, for drawing them to a target of
    * their own that has no scene depth to test against. `clip` maps a
    * world-space ray direction node to the distance at which that ray reaches
-   * scene geometry; the march stops there.
+   * scene geometry; the march stops there when that is inside the cloud slab.
+   * Geometry in front of the slab does not stop it: whoever blends the target
+   * hides the clouds there, and the target stays complete, so it can be
+   * accumulated over frames.
+   *
+   * `ditherPhase` (a float node, whole numbers) shifts the per-pixel dither;
+   * stepping it every frame lets that accumulation average the grain away.
    */
-  createClippedMaterial: (clip: (rayDirection: unknown) => unknown) => THREE.NodeMaterial
+  createClippedMaterial: (
+    clip: (rayDirection: unknown) => unknown,
+    ditherPhase?: unknown
+  ) => THREE.NodeMaterial
   params: VolumeCloudLayerParams
   /** Wind in m/s: x/z drift the whole field, y scrolls the shape noise so clouds evolve. */
   wind: THREE.Vector3
@@ -401,7 +410,10 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
   // `clip` gives, for a world-space ray direction, the distance past which the
   // ray is behind scene geometry. It is only used where the clouds are drawn to
   // a target of their own with no depth buffer to test against.
-  const buildColorNode = (clip: ((rayDirection: ShaderNode) => ShaderNode) | null) => Fn(() => {
+  const buildColorNode = (
+    clip: ((rayDirection: ShaderNode) => ShaderNode) | null,
+    ditherPhase: ShaderNode | null = null
+  ) => Fn(() => {
     const result = vec4(0).toVar()
 
     const rayOrigin = cameraPosition
@@ -414,7 +426,10 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
     const tMax = max(tA, tB)
     const tNear = max(max(tMin.x, tMin.y), max(tMin.z, 0)).toVar()
     const tFar = min(min(tMax.x, tMax.y), tMax.z).toVar()
-    if (clip) tFar.assign(min(tFar, clip(rayDirection)))
+    if (clip) {
+      const limit = clip(rayDirection).toVar()
+      tFar.assign(select(limit.greaterThan(tNear), min(tFar, limit), tFar))
+    }
 
     If(tFar.greaterThan(tNear), () => {
       // Sun and sky light at the cloud layer, from the same atmosphere that
@@ -469,9 +484,13 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
       const extinctionScale = min(density, fineStep.reciprocal().mul(MAX_STEP_DEPTH)).toVar()
       // Per-pixel offset turns step banding into grain. Interleaved gradient
       // noise (Jimenez 2014) spreads it evenly between neighbours, so without
-      // temporal accumulation it reads as a fine dither, not sand.
+      // temporal accumulation it reads as a fine dither, not sand. Shifted by
+      // 5.588238 pixels per frame, successive frames fill in each other's gaps.
+      const ditherPixel = ditherPhase
+        ? screenCoordinate.xy.add(ditherPhase.mul(5.588238))
+        : screenCoordinate.xy
       const jitter = fract(
-        float(52.9829189).mul(fract(dot(screenCoordinate.xy, vec2(0.06711056, 0.00583715))))
+        float(52.9829189).mul(fract(dot(ditherPixel, vec2(0.06711056, 0.00583715))))
       )
 
       // Distance travelled inside the segment.
@@ -660,11 +679,14 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
     wind,
     sunVisibility,
     viewTransmittance,
-    createClippedMaterial: (clip) => {
+    createClippedMaterial: (clip, ditherPhase) => {
       const clipped = new THREE.NodeMaterial()
       configureMaterial(clipped)
       clipped.depthTest = false
-      clipped.colorNode = buildColorNode(clip as (rayDirection: ShaderNode) => ShaderNode)
+      clipped.colorNode = buildColorNode(
+        clip as (rayDirection: ShaderNode) => ShaderNode,
+        (ditherPhase as ShaderNode) ?? null
+      )
       extraMaterials.push(clipped)
       return clipped
     },

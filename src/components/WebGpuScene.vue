@@ -18,7 +18,8 @@ import BloomNode, { bloom } from 'three/addons/tsl/display/BloomNode.js'
 import { add, cameraPosition, color, context, Fn, materialColor, mrt, output, pass, renderOutput, vec4 } from 'three/tsl'
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js'
 import * as TSL from 'three/tsl'
-import { createReservoirWater, type ReservoirWaterHandle } from '../lib/ReservoirWater'
+import { createReservoirWater, type ReservoirPoolInfo, type ReservoirWaterHandle } from '../lib/ReservoirWater'
+import { bakeFloodField } from '../lib/ReservoirFlood'
 import { SunGlareNode } from '../lib/SunGlareNode'
 import { createBacklightVeil, type BacklightVeilHandle } from '../lib/BacklightVeil'
 import { createCloudMirror, type CloudMirrorHandle } from '../lib/CloudMirror'
@@ -128,6 +129,10 @@ const pickEnabled = ref(true)
 const towerLayerCount = ref(0)
 const towerShown = ref(0)
 const towerPlaying = ref(false)
+/** Reservoir level above the river surface at the dam, for the panel (metres). */
+const waterRiseShown = ref(0)
+const waterRiseMax = ref(0)
+const waterRising = ref(false)
 
 const statsFps = ref('0')
 const statsFrameMs = ref('0.0')
@@ -765,6 +770,91 @@ function materialNameFromHit(mesh: THREE.Mesh, faceMaterialIndex?: number): stri
   return material?.name || '(unnamed)'
 }
 
+/** World-space box of the dam, once its model is in: the water raises the reservoir against it. */
+let damBox: THREE.Box3 | null = null
+/** Reservoir level the scene wants, and how fast the rising animation climbs. */
+const waterLevel = { rise: 0, speed: 3 }
+/** Level the rising animation is heading for, or null while it is idle. */
+let waterRiseGoal: number | null = null
+
+function applyWaterRise() {
+  if (reservoirWater) {
+    reservoirWater.levelRise = waterLevel.rise
+    waterRiseMax.value = reservoirWater.maxLevelRise
+    // Before the dam is known the water cannot rise; keep what was asked for.
+    if (reservoirWater.maxLevelRise > 0) waterLevel.rise = reservoirWater.levelRise
+  }
+  waterRiseShown.value = waterLevel.rise
+  waterRising.value = waterRiseGoal !== null
+}
+
+/** What the flood field needs, once the dam and the water have found each other. */
+let reservoirPool: ReservoirPoolInfo | null = null
+
+function bindDamToWater() {
+  if (!damBox || !reservoirWater) return
+  reservoirPool = reservoirWater.setDam(damBox)
+  applyWaterRise()
+}
+
+/**
+ * Works out where a raised reservoir reaches. Needs every ground model in
+ * place, so it runs once the models are loaded.
+ */
+async function prepareReservoirFlood() {
+  const pool = reservoirPool
+  const water = reservoirWater
+  if (!pool || !water || !renderer || !scene || !modelGroup || pool.maxRise <= 0) return
+  const exclude: THREE.Object3D[] = [pool.root]
+  if (treeScatter) {
+    exclude.push(treeScatter.group)
+    if ('barkGroup' in treeScatter) exclude.push(treeScatter.barkGroup)
+  }
+  const ready = await bakeFloodField({
+    renderer,
+    scene,
+    ground: modelGroup,
+    exclude,
+    bounds: pool.bounds,
+    base: pool.base,
+    maxRise: pool.maxRise,
+    seeds: pool.seeds
+  })
+  if (disposed || reservoirWater !== water) return
+  if (!ready) {
+    console.warn('库区淹没范围计算失败，水位上涨不可用。')
+    return
+  }
+  water.floodReady = true
+  applyWaterRise()
+}
+
+/** Fill the reservoir from where it stands to the full pool. */
+function playWaterRise() {
+  if (!reservoirWater || reservoirWater.maxLevelRise <= 0) return
+  if (waterLevel.rise >= reservoirWater.maxLevelRise - 0.01) waterLevel.rise = 0
+  waterRiseGoal = reservoirWater.maxLevelRise
+  applyWaterRise()
+}
+
+function pauseWaterRise() {
+  waterRiseGoal = null
+  applyWaterRise()
+}
+
+function resetWaterRise() {
+  waterRiseGoal = null
+  waterLevel.rise = 0
+  applyWaterRise()
+}
+
+function updateWaterRise(deltaSeconds: number) {
+  if (waterRiseGoal === null) return
+  waterLevel.rise = Math.min(waterLevel.rise + waterLevel.speed * deltaSeconds, waterRiseGoal)
+  if (waterLevel.rise >= waterRiseGoal) waterRiseGoal = null
+  applyWaterRise()
+}
+
 function syncTowerUi() {
   towerLayerCount.value = towerReveal?.count ?? 0
   towerShown.value = towerReveal?.shown ?? 0
@@ -976,7 +1066,9 @@ function buildCurrentSceneConfig(): SceneConfig {
           showUv: water.showUv,
           rippleStrength: Number(water.params.rippleStrength.value),
           rippleScale: Number(water.params.rippleScale.value),
-          clarity: Number(water.params.clarity.value)
+          clarity: Number(water.params.clarity.value),
+          levelRise: Number(waterLevel.rise.toFixed(2)),
+          levelRiseSpeed: waterLevel.speed
         }
       : undefined,
     dxTerrain: dx
@@ -1098,6 +1190,11 @@ function applySceneConfig(cfg: SceneConfig) {
       reservoirWater.params.rippleScale.value = w.rippleScale
     }
     if (typeof w.clarity === 'number') reservoirWater.params.clarity.value = w.clarity
+    if (typeof w.levelRiseSpeed === 'number' && w.levelRiseSpeed > 0) waterLevel.speed = w.levelRiseSpeed
+    if (typeof w.levelRise === 'number' && waterRiseGoal === null) {
+      waterLevel.rise = Math.max(w.levelRise, 0)
+      applyWaterRise()
+    }
   }
 
   if (cfg.dxTerrain) {
@@ -1560,7 +1657,7 @@ function applySunIntensity() {
     // Canopy: warm translucency toward the sun and a little sky fill in shadow.
     const day = heightFog.params.daylight.value as number
     setLeafBacklight(sunDirectionWorld, leafBacklightColor.setRGB(0.16, 0.13, 0.08).multiplyScalar(day))
-    setLeafSkyFill(leafFillColor.setRGB(0.022, 0.028, 0.038).multiplyScalar(day))
+    setLeafSkyFill(leafFillColor.setRGB(0.075, 0.09, 0.11).multiplyScalar(day))
     setLeafSkySheen(leafSheenColor.copy(LEAF_SHEEN).multiplyScalar(day))
   }
 }
@@ -2395,6 +2492,18 @@ function setupDebugPanel() {
       .onChange((value) => {
         water.params.clarity.value = value
       })
+    waterFolder
+      .add(waterLevel, 'rise', 0, Math.max(water.maxLevelRise, 1), 0.1)
+      .name('水位上涨（米）')
+      .listen()
+      .onChange(() => {
+        waterRiseGoal = null
+        applyWaterRise()
+      })
+    waterFolder.add(waterLevel, 'speed', 0.2, 20, 0.1).name('上涨速度（米/秒）')
+    waterFolder.add({ play: playWaterRise }, 'play').name('播放水位上涨')
+    waterFolder.add({ pause: pauseWaterRise }, 'pause').name('暂停上涨')
+    waterFolder.add({ reset: resetWaterRise }, 'reset').name('水位复位')
   }
 
   if (roadHighlight) {
@@ -2805,6 +2914,14 @@ async function loadAllModels() {
       }
     }
     modelGroup!.add(model)
+    // Both need their final place in the scene, and either can load first.
+    if (/SM_MS_DaBa/i.test(url)) {
+      model.updateWorldMatrix(true, true)
+      damBox = new THREE.Box3().setFromObject(model)
+      bindDamToWater()
+    } else if (isWaterModelUrl(url)) {
+      bindDamToWater()
+    }
   }
 
   /** Proxy terrain to replace with its full model (mesh + maps) once that loads. */
@@ -2858,6 +2975,8 @@ async function loadAllModels() {
     // 模块仍按 crsConfig（X=东，Z=-北）实现，修好着色后再打开。
     orthoDrape?.dispose()
     orthoDrape = null
+    // Before the trees are placed: only the ground is in the scene.
+    await prepareReservoirFlood()
     loadingStage.value = '布置植被…'
     loadingProgress.value = 0.84
     progressText.value = '正在按点位布置植被…'
@@ -3043,7 +3162,8 @@ async function initScene() {
         scenePass,
         camera,
         scale: cloudScale,
-        reversedDepth: renderer.reversedDepthBuffer === true
+        reversedDepth: renderer.reversedDepthBuffer === true,
+        temporal: devQuery?.get('cloudTaa') !== '0'
       })
       hazedNode = cloudScreen.apply(aerialNode)
       if (volumeCloud) {
@@ -3074,6 +3194,7 @@ async function initScene() {
         get treeShade() { return treeShadeMask },
         get trees() { return treeScatter },
         get cloud() { return volumeCloud },
+        get water() { return reservoirWater },
         THREE,
         TSL,
         LEAF_SHEEN,
@@ -3124,6 +3245,7 @@ async function initScene() {
           updateCameraFlight(dt)
           promoteHiResIfNeeded()
           if (reservoirWater) reservoirWater.update(dt)
+          updateWaterRise(dt)
           if (volumeCloud) volumeCloud.update(dt, camera.position.y)
           if (cloudScreen) cloudScreen.update()
           if (backlightVeil) backlightVeil.update(camera, dt)
@@ -3211,6 +3333,9 @@ onBeforeUnmount(() => {
   if (reservoirWater) {
     reservoirWater.dispose()
     reservoirWater = null
+    damBox = null
+    reservoirPool = null
+    waterRiseGoal = null
   }
   if (cloudMirror) {
     cloudMirror.dispose()
@@ -3405,6 +3530,18 @@ onBeforeUnmount(() => {
         <button type="button" @click="showIntakeTower(towerShown - 1)">收一层</button>
         <button type="button" @click="showIntakeTower(towerShown + 1)">加一层</button>
       </div>
+      <template v-if="waterRiseMax > 0">
+        <div class="pick-title water-title">库区水位</div>
+        <div class="pick-row">
+          <span>已上涨</span>
+          <span>{{ waterRiseShown.toFixed(1) }} / {{ waterRiseMax.toFixed(0) }} m</span>
+        </div>
+        <div class="tower-actions">
+          <button type="button" :disabled="waterRising" @click="playWaterRise">水位上涨</button>
+          <button type="button" :disabled="!waterRising" @click="pauseWaterRise">暂停</button>
+          <button type="button" @click="resetWaterRise">复位</button>
+        </div>
+      </template>
     </div>
     <div v-if="showDebugUi && !loading && !errorMessage && !sceneLoading && !introFlying && pickedModelName" class="pick-panel">
       <div class="pick-title">已拾取</div>
@@ -3717,6 +3854,10 @@ onBeforeUnmount(() => {
 .tower-actions button:disabled {
   opacity: 0.45;
   cursor: default;
+}
+
+.water-title {
+  margin-top: 12px;
 }
 
 .pick-panel {

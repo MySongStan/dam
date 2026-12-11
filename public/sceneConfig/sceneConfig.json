@@ -39,7 +39,7 @@
     "sunIntensity": 1.0,
     "directSun": true,
     "castShadow": true,
-    "environmentIntensity": 1.4,
+    "environmentIntensity": 2.0,
     "exposure": 4.0
   },
   "lensFlare": {
@@ -68,10 +68,14 @@
     "color": "#1d4b4f",
     "flowSpeed": 5,
     "showFlow": false,
+    "speedByWidth": true,
+    "colorByWidth": true,
     "showUv": false,
-    "rippleStrength": 0.35,
+    "rippleStrength": 0.5,
     "rippleScale": 1,
-    "clarity": 3.5
+    "clarity": 1.5,
+    "levelRise": 0,
+    "levelRiseSpeed": 3
   },
   "dxTerrain": {
     "strength": 1,

@@ -71,6 +71,10 @@ export interface SceneConfig {
     rippleStrength?: number
     rippleScale?: number
     clarity?: number
+    /** Metres the reservoir stands above the river surface at the dam. */
+    levelRise?: number
+    /** Speed of the rising-water animation, metres per second. */
+    levelRiseSpeed?: number
   }
   dxTerrain?: {
     strength?: number

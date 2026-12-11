@@ -13,7 +13,9 @@ import {
   clamp,
   length,
   max,
+  normalLocal,
   positionGeometry,
+  uv,
   varying,
   color,
   dot,
@@ -153,6 +155,52 @@ export function readLeafMeanLuminance(material: THREE.Material | THREE.Material[
   return 0.14
 }
 
+const measuredLeafLuminance = new WeakMap<object, number>()
+
+/**
+ * Mean linear luminance of the opaque texels of a leaf map, or null while its
+ * image has not loaded. The leaf colour divides the map by this to get relief
+ * around 1; a wrong mean brightens or darkens a whole species.
+ */
+export function measureLeafLuminance(map: THREE.Texture | null): number | null {
+  const image = map?.image as (CanvasImageSource & { width?: number; height?: number; complete?: boolean }) | undefined
+  if (!map || !image || image.complete === false || !image.width || !image.height) return null
+  const cached = measuredLeafLuminance.get(image)
+  if (cached !== undefined) return cached
+  const size = 64
+  const canvas = document.createElement('canvas')
+  canvas.width = size
+  canvas.height = size
+  const context = canvas.getContext('2d', { willReadFrequently: true })
+  if (!context) return null
+  context.drawImage(image, 0, 0, size, size)
+  const { data } = context.getImageData(0, 0, size, size)
+  const toLinear = (value: number) => {
+    const c = value / 255
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+  }
+  let sum = 0
+  let weight = 0
+  for (let i = 0; i < data.length; i += 4) {
+    const alpha = data[i + 3] / 255
+    if (alpha < 0.3) continue
+    sum += (0.2126 * toLinear(data[i]) + 0.7152 * toLinear(data[i + 1]) + 0.0722 * toLinear(data[i + 2])) * alpha
+    weight += alpha
+  }
+  if (weight <= 0) return null
+  const mean = sum / weight
+  measuredLeafLuminance.set(image, mean)
+  return mean
+}
+
+/** Set the mean map luminance of a material that went through `applySeasonLeafColor`. */
+export function setSeasonLeafMeanLuminance(material: THREE.Material, mean: number): boolean {
+  const data = material.userData?.[SEASON_USERDATA] as SeasonLeafUserData | undefined
+  if (!data || !(mean > 0)) return false
+  data.meanLuminance.value = mean
+  return true
+}
+
 /**
  * Wire ez-tree's shared season palette into a custom leaf material colorNode.
  * Matches stock ez-tree: `materialColor` already includes map × color — do not sample the map again.
@@ -170,21 +218,37 @@ export function applySeasonLeafColor(
   const leafTint = uniform(tint)
   const seasonalOn = options.seasonal !== false
 
-  // Crown volume: occlusion grows toward the trunk and the lowest branches; the
-  // sunlit top is a little warmer, the shaded skirt a little cooler.
+  // Crown volume, evaluated per vertex. Three things give a crown its depth:
+  // - it is darker inside than at the tips of its branches, and darker low
+  //   down than at the top;
+  // - each sprig is darker at its base than at its tip, which is what lets
+  //   the eye pick the branches apart once the needles are too small to see;
+  // - the sky lights it from above: the fill is stronger on faces that look up.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- TSL node unions (varying / const) have no common typed form
   type LooseNode = any
   let crownOcclusion: LooseNode = null
   let crownShade: LooseNode = float(1)
+  let skyFacing: LooseNode = float(1)
   if (options.crown) {
     const { minY, height, radius } = options.crown
     const h = positionGeometry.y.sub(minY).div(Math.max(height, 1e-3)).saturate()
-    const r = length(positionGeometry.xz).div(Math.max(radius, 1e-3)).saturate()
-    const occlusion = mix(float(0.5), float(1), smoothstep(0, 0.8, h)).mul(
-      mix(float(0.7), float(1), max(r, h))
+    // Outline of the crown at this height: a cone for conifers, a ball otherwise.
+    const outline: LooseNode = options.evergreen
+      ? mix(float(1), float(0.16), h)
+      : max(float(1).sub(h.mul(2).sub(1).pow(2)), 0.06).sqrt()
+    const outward = length(positionGeometry.xz)
+      .div(outline.mul(Math.max(radius, 1e-3)))
+      .saturate()
+    const inside = mix(float(0.5), float(1), smoothstep(0.1, 0.85, outward))
+    const low = mix(float(0.66), float(1), smoothstep(0, 0.7, h))
+    const occlusion = inside.mul(low)
+    // uv.y runs from the base of a sprig (0) to its tip (1).
+    const sprig = mix(float(0.62), float(1.2), smoothstep(0.05, 0.95, uv().y))
+    crownOcclusion = varying(occlusion.mul(sprig))
+    crownShade = varying(
+      mix(vec3(0.95, 0.98, 1.03), vec3(1.02, 1.01, 0.97), h).mul(occlusion).mul(sprig)
     )
-    crownOcclusion = varying(occlusion)
-    crownShade = varying(mix(vec3(0.92, 0.97, 1.04), vec3(1.05, 1.03, 0.93), h).mul(occlusion))
+    skyFacing = varying(mix(float(0.45), float(1), normalLocal.y.mul(0.5).add(0.5).saturate()))
   }
 
   const leafColor = Fn(() => {
@@ -192,10 +256,12 @@ export function applySeasonLeafColor(
     const base = materialColor
     const lumaWeights = vec3(0.2126, 0.7152, 0.0722)
     const luma = dot(base.rgb, lumaWeights)
-    // Texture luminance keeps the needle / leaf structure, but a narrow, softened
-    // range stops individual cards from sparkling into high-frequency noise.
-    const rawDetail = clamp(luma.div(meanLuminance), 0.6, 1.45)
-    const detail = mix(float(1), rawDetail, 0.5)
+    // Texture luminance carries the needle / leaf structure. Up close it is
+    // kept almost whole, or a card reads as a flat paper cut-out; with distance
+    // it is narrowed, so individual cards do not sparkle into noise.
+    const viewDistance = length(positionWorld.sub(cameraPosition))
+    const rawDetail = clamp(luma.div(meanLuminance), 0.45, 1.5)
+    const detail = mix(float(1), rawDetail, mix(float(0.9), float(0.4), smoothstep(120, 500, viewDistance)))
 
     // ~per-tree variation (trees are ~9 m apart) and stand-level patches.
     let perTree, stand
@@ -211,17 +277,18 @@ export function applySeasonLeafColor(
     const perTree2 = sin(perTree.mul(9.0).add(stand.mul(5.0))).mul(0.5).add(0.5)
     const blend = clamp(perTree.mul(0.7).add(stand.mul(0.3)), 0, 1)
 
-    // Evergreen forest: warm olive conifer greens that sit with the yellow-green
-    // forest of the aerial photo under it (cold blue-greens read as stuck-on).
-    const deep = color(0x31441c)
-    const mid = color(0x445c25)
-    const olive = color(0x5e6b32)
-    const blueGreen = color(0x3f5532)
+    // Evergreen forest: deep conifer greens. They stay on the green side of
+    // olive: a warm afternoon sun already pushes them toward yellow, and an
+    // olive albedo under that light turns lime.
+    const deep = color(0x2c4322)
+    const mid = color(0x3f5f2b)
+    const olive = color(0x566630)
+    const blueGreen = color(0x36563a)
     const conifer = mix(deep, mid, perTree).toVar()
-    conifer.assign(mix(conifer, olive, smoothstep(0.45, 0.95, stand).mul(0.55)))
+    conifer.assign(mix(conifer, olive, smoothstep(0.45, 0.95, stand).mul(0.45)))
     conifer.assign(mix(conifer, blueGreen, smoothstep(0.55, 0.9, perTree2).mul(0.6)))
     // Value spread between neighbours, so a stand is not one flat tone.
-    conifer.mulAssign(mix(float(0.8), float(1.16), perTree2))
+    conifer.mulAssign(mix(float(0.84), float(1.1), perTree2))
     const ezNeedle = mix(seasonUniforms.uEvergreenColorA, seasonUniforms.uEvergreenColorB, blend)
     const ezNeedleLuma = dot(ezNeedle, lumaWeights).max(0.001)
     const coniferLuma = dot(conifer, lumaWeights)
@@ -230,10 +297,16 @@ export function applySeasonLeafColor(
     // Broadleaf: summer olive, and only some trees turn. The ez-tree autumn
     // palette is pure orange / gold, so it is desaturated and darkened into
     // muted russet / ochre before it is used as an accent.
-    const summerOlive = color(0x46622c)
+    const summerColor = new THREE.Color(0x334a28)
+    const summerLuminance = 0.2126 * summerColor.r + 0.7152 * summerColor.g + 0.0722 * summerColor.b
+    const summerOlive = color(summerColor)
     const ezLeaf = mix(seasonUniforms.uLeafColorA, seasonUniforms.uLeafColorB, perTree2)
-    const ezLeafLuma = dot(ezLeaf, lumaWeights)
-    const tamedLeaf = mix(vec3(ezLeafLuma), ezLeaf, 0.5).mul(0.68)
+    const ezLeafLuma = dot(ezLeaf, lumaWeights).max(0.001)
+    // Hue from the season palette, brightness from the summer leaf: the stock
+    // autumn colours are several times brighter than a green crown, and a tree
+    // half way between the two came out lime.
+    const turnedLuma = float(summerLuminance * 1.3)
+    const tamedLeaf = mix(vec3(ezLeafLuma), ezLeaf, 0.5).mul(turnedLuma.div(ezLeafLuma))
     // Only a few broadleaves turn; scattered orange crowns read as dead trees.
     const turned = smoothstep(0.62, 0.9, perTree)
     const broadleaf = mix(summerOlive, tamedLeaf, turned)
@@ -254,7 +327,9 @@ export function applySeasonLeafColor(
     const view = normalize(positionWorld.sub(cameraPosition))
     const forward = saturate(view.dot(leafBacklightDirection))
     const sss = pow(forward, 4).mul(0.35).add(pow(forward, 16).mul(0.4))
-    const lit = leafColor.rgb.mul(leafBacklightRadiance.mul(sss).add(leafSkyFill))
+    // Lambert leaves take no light from the sky environment: this fill is all
+    // the light a crown has in shadow, so it follows which way a face looks.
+    const lit = leafColor.rgb.mul(leafBacklightRadiance.mul(sss).add(leafSkyFill.mul(skyFacing)))
     if (!options.sheen) return lit
     const sheen: LooseNode = crownOcclusion ? leafSkySheen.mul(crownOcclusion) : leafSkySheen
     return lit.add(sheen)

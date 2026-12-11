@@ -47,6 +47,7 @@ import {
   viewportSharedTexture
 } from 'three/tsl'
 import { MeshBVH, acceleratedRaycast } from 'three-mesh-bvh'
+import { floodLevel, floodReach, setFloodLevel } from './ReservoirFlood'
 
 /**
  * Water for the river and reservoir.
@@ -95,6 +96,19 @@ export interface ReservoirWaterParams {
   clarity: ReturnType<typeof uniform>
 }
 
+export interface ReservoirPoolInfo {
+  /** World height of the river surface at the dam, where the pool starts. */
+  base: number
+  /** Highest rise above `base` the pool allows. */
+  maxRise: number
+  /** World x/z extent of the pool sheet. */
+  bounds: THREE.Box2
+  /** World x/z points on the water just above the dam. */
+  seeds: THREE.Vector2[]
+  /** The water model; not ground. */
+  root: THREE.Object3D
+}
+
 export interface ReservoirWaterHandle {
   /** The water surfaces, one per strip of the source model. */
   meshes: THREE.Mesh[]
@@ -115,6 +129,24 @@ export interface ReservoirWaterHandle {
    * has no artist UV; ripples use `stream` in metres (across, along).
    */
   showUv: boolean
+  /**
+   * Tells the water where the dam is (its world-space bounding box). The strip
+   * that ends at the dam is the reservoir. Returns what the flood field
+   * (`bakeFloodField`) needs to work out where a raised pool reaches, or null
+   * when no strip ends near the box.
+   */
+  setDam: (box: THREE.Box3) => ReservoirPoolInfo | null
+  /** Set once the flood field is baked; the level cannot rise before that. */
+  floodReady: boolean
+  /**
+   * Metres the reservoir stands above the river surface at the dam, 0 to
+   * `maxLevelRise`. Above 0 a level pool lies behind the dam: it covers the
+   * valley floor as far as the flood field says the pool reaches, and the
+   * river runs into it upstream.
+   */
+  levelRise: number
+  /** Rise that brings the pool to a little under the dam crest; 0 until `floodReady`. */
+  readonly maxLevelRise: number
   update: (deltaSeconds: number) => void
   dispose: () => void
 }
@@ -166,6 +198,20 @@ const FLOW_ARROW_BANK = 2.2
 const FLOW_ARROW_OPACITY = 0.92
 /** Checker size for the stream-UV debug overlay, in metres. */
 const UV_DEBUG_TILE = 20
+
+/** The pool stops this far under the dam crest. */
+const POOL_FREEBOARD = 8
+/** The pool sheet reaches this far past the reservoir strip; the terrain cuts it to shape. */
+const POOL_MARGIN = 1500
+/** Quads along each side of the pool sheet. */
+const POOL_SEGMENTS = 48
+/**
+ * How still the pool is: its ripples travel as on a channel this many times
+ * the typical width (only with speed-by-width on).
+ */
+const POOL_STILLNESS = 2.5
+/** A strip the pool has risen over fades out across this much height. */
+const POOL_DROWN_FADE = 0.5
 
 const WATER_IOR = 1.333
 /** Reflectance of water seen straight on. */
@@ -412,6 +458,8 @@ function buildStreamGeometry(sections: CrossSection[]): THREE.BufferGeometry {
   const banks = new Float32Array(vertexCount)
   const channelWidths = new Float32Array(vertexCount)
   const flowTravels = new Float32Array(vertexCount)
+  // 0 on every strip; 1 on the level pool behind the dam (see `setDam`).
+  const pools = new Float32Array(vertexCount)
   const widths = smoothChannelWidths(lefts.map((left, i) => Math.max(left.distanceTo(rights[i]), 1)))
   /** Conventional UV: x = bank-to-bank 0..1, y = downstream 0..1. */
   const uvs = new Float32Array(vertexCount * 2)
@@ -464,6 +512,7 @@ function buildStreamGeometry(sections: CrossSection[]): THREE.BufferGeometry {
   geometry.setAttribute('bank', new THREE.BufferAttribute(banks, 1))
   geometry.setAttribute('channelWidth', new THREE.BufferAttribute(channelWidths, 1))
   geometry.setAttribute('flowTravel', new THREE.BufferAttribute(flowTravels, 1))
+  geometry.setAttribute('pool', new THREE.BufferAttribute(pools, 1))
   geometry.setIndex(indices)
   geometry.computeVertexNormals()
   geometry.computeBoundingBox()
@@ -487,9 +536,9 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   const { source, rippleMaps } = options
 
   const color = uniform(new THREE.Color('#1d4b4f'))
-  const rippleStrength = uniform(0.25)
+  const rippleStrength = uniform(0.5)
   const rippleScale = uniform(1)
-  const clarity = uniform(3.5)
+  const clarity = uniform(1.5)
   const layers = RIPPLE_LAYERS.map((layer) => ({
     ...layer,
     radians: THREE.MathUtils.degToRad(layer.angle)
@@ -519,9 +568,9 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   const widthRef = uniform(1)
   const flowTime = uniform(0)
   /** 0: one speed. 1: narrower runs faster, still downstream. */
-  const speedByWidth = uniform(0)
+  const speedByWidth = uniform(1)
   /** 0: the water colour. 1: lighter where the strip is narrower. */
-  const colorByWidth = uniform(0)
+  const colorByWidth = uniform(1)
   const alongAt = (speedScale: number) => {
     const carried = attribute('flowTravel', 'float').div(max(widthRef, float(1)))
     const along = mix(stream.y, carried, speedByWidth)
@@ -567,6 +616,9 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     )
   /** 1 on the river bed, 0 where the strip hangs past the terrain. */
   const overBed = (): ShaderNode => smoothstep(BED_CLIP_FAR, BED_CLIP_NEAR, waterPath())
+
+  // 1 on the level pool behind the dam (see `setDam`), 0 on the strips.
+  const onPool: ShaderNode = attribute('pool', 'float')
 
   // Same discharge through the strip: a narrower section runs faster.
   // The ramp ends are filled from the mesh once the strips are built, far
@@ -654,9 +706,17 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   // so the surface itself is solid except where it meets the shore or hangs
   // past the terrain at the edge of a strip.
   material.opacityNode = Fn(() => {
-    return smoothstep(0, SHORE_FADE_DEPTH, verticalDepth())
-      .mul(smoothstep(0, BANK_FADE, bank))
+    // Where the raised pool reaches: not past the dam, not into the next valley.
+    const reach = floodReach(positionWorld).toVar()
+    // A strip is cut at its banks and where it hangs past the terrain, and is
+    // under water where the pool has risen over it.
+    const above = smoothstep(floodLevel.sub(POOL_DROWN_FADE), floodLevel, positionWorld.y)
+    const strip = smoothstep(0, BANK_FADE, bank)
       .mul(overBed())
+      .mul(mix(float(1), above, reach))
+    // The pool sheet is far larger than the reservoir: the terrain rising
+    // through it is its shore.
+    return smoothstep(0, SHORE_FADE_DEPTH, verticalDepth()).mul(mix(strip, reach, onPool))
   })()
 
   // Follows the mirrored line of sight across the screen until it goes behind
@@ -855,9 +915,176 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     `河道面宽 ${fastWidth.toFixed(0)}–${slowWidth.toFixed(0)} m 渐变到快–慢，基准 ${midWidth.toFixed(0)} m（${widthSamples.length} 个断面）`
   )
 
+  // --- Level pool behind the dam ------------------------------------------
+  let poolMesh: THREE.Mesh | null = null
+  let poolBase = 0
+  let maxLevelRise = 0
+  let levelRise = 0
+  let floodReady = false
+  const poolFromRoot = new THREE.Matrix4()
+  const applyLevelRise = () => {
+    if (!poolMesh) return
+    poolMesh.visible = levelRise > 0
+    setFloodLevel(levelRise > 0 ? poolBase + levelRise : null)
+    // The sheet's vertices are in world space; undo the root's transform.
+    poolMesh.matrix.copy(poolFromRoot).multiply(new THREE.Matrix4().makeTranslation(0, levelRise, 0))
+    poolMesh.matrixWorldNeedsUpdate = true
+  }
+
+  const setDam = (box: THREE.Box3): ReservoirPoolInfo | null => {
+    if (box.isEmpty()) return null
+    source.updateWorldMatrix(true, true)
+    const damCentre = box.getCenter(new THREE.Vector3())
+    const reach = Math.max(box.max.x - box.min.x, box.max.z - box.min.z)
+    const rowSize = COLUMNS + 1
+
+    // The reservoir is the strip whose downstream end is at the dam; if a
+    // tail-water strip ends there too, the reservoir is the higher one.
+    let reservoir: THREE.Mesh | null = null
+    const end = new THREE.Vector3()
+    const scratch = new THREE.Vector3()
+    for (const mesh of meshes) {
+      const position = mesh.geometry.getAttribute('position')
+      const lastRow = position.count - rowSize
+      const candidate = new THREE.Vector3()
+        .fromBufferAttribute(position, lastRow)
+        .add(scratch.fromBufferAttribute(position, lastRow + COLUMNS))
+        .multiplyScalar(0.5)
+        .applyMatrix4(mesh.matrixWorld)
+      if (Math.hypot(candidate.x - damCentre.x, candidate.z - damCentre.z) > reach) continue
+      if (!reservoir || candidate.y > end.y) {
+        reservoir = mesh
+        end.copy(candidate)
+      }
+    }
+    if (!reservoir) return null
+
+    const position = reservoir.geometry.getAttribute('position')
+    const lastRow = position.count - rowSize
+    const downstream = new THREE.Vector3()
+      .fromBufferAttribute(reservoir.geometry.getAttribute('flowDir'), lastRow)
+      .transformDirection(reservoir.matrixWorld)
+    downstream.y = 0
+    downstream.normalize()
+    const across = new THREE.Vector3(-downstream.z, 0, downstream.x)
+
+    poolBase = end.y
+    maxLevelRise = Math.max(box.max.y - POOL_FREEBOARD - poolBase, 0)
+
+    // A sheet over every part of the reservoir the full pool can reach.
+    const top = poolBase + maxLevelRise
+    const bounds = new THREE.Box2()
+    // The pool starts on the last stretch of river before the dam.
+    const seeds: THREE.Vector2[] = []
+    for (let i = 0; i < position.count; i++) {
+      scratch.fromBufferAttribute(position, i).applyMatrix4(reservoir.matrixWorld)
+      if (scratch.y <= top) bounds.expandByPoint(new THREE.Vector2(scratch.x, scratch.z))
+      const column = i % rowSize
+      if (scratch.y <= poolBase + 0.5 && column > 0 && column < COLUMNS) {
+        seeds.push(new THREE.Vector2(scratch.x, scratch.z))
+      }
+    }
+    bounds.expandByScalar(POOL_MARGIN)
+
+    const side = POOL_SEGMENTS + 1
+    const count = side * side
+    const positions = new Float32Array(count * 3)
+    const streams = new Float32Array(count * 2)
+    const flowDirs = new Float32Array(count * 3)
+    const banks = new Float32Array(count).fill(1e4)
+    const channelWidths = new Float32Array(count).fill(Number(widthSlow.value) * 2)
+    const flowTravels = new Float32Array(count)
+    const pools = new Float32Array(count).fill(1)
+    const uvs = new Float32Array(count * 2)
+    const rootInverse = source.matrixWorld.clone().invert()
+    const stillWidth = Number(widthRef.value) * POOL_STILLNESS
+    for (let i = 0; i < side; i++) {
+      for (let j = 0; j < side; j++) {
+        const vertex = i * side + j
+        const x = THREE.MathUtils.lerp(bounds.min.x, bounds.max.x, j / POOL_SEGMENTS)
+        const z = THREE.MathUtils.lerp(bounds.min.y, bounds.max.y, i / POOL_SEGMENTS)
+        positions.set([x, poolBase, z], vertex * 3)
+        const offsetX = x - end.x
+        const offsetZ = z - end.z
+        const along = offsetX * downstream.x + offsetZ * downstream.z
+        streams.set([offsetX * across.x + offsetZ * across.z, along], vertex * 2)
+        // World space, like the positions: the sheet's world matrix is a plain lift.
+        flowDirs.set([downstream.x, 0, downstream.z], vertex * 3)
+        flowTravels[vertex] = along * stillWidth
+        uvs.set([j / POOL_SEGMENTS, i / POOL_SEGMENTS], vertex * 2)
+      }
+    }
+    const indices: number[] = []
+    for (let i = 0; i < POOL_SEGMENTS; i++) {
+      for (let j = 0; j < POOL_SEGMENTS; j++) {
+        const a = i * side + j
+        const b = a + 1
+        const c = a + side
+        const d = c + 1
+        // Wound to face up (x to the right, z toward the viewer).
+        indices.push(a, c, b, b, c, d)
+      }
+    }
+    const geometry = new THREE.BufferGeometry()
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+    geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
+    geometry.setAttribute('stream', new THREE.BufferAttribute(streams, 2))
+    geometry.setAttribute('flowDir', new THREE.BufferAttribute(flowDirs, 3))
+    geometry.setAttribute('bank', new THREE.BufferAttribute(banks, 1))
+    geometry.setAttribute('channelWidth', new THREE.BufferAttribute(channelWidths, 1))
+    geometry.setAttribute('flowTravel', new THREE.BufferAttribute(flowTravels, 1))
+    geometry.setAttribute('pool', new THREE.BufferAttribute(pools, 1))
+    geometry.setIndex(indices)
+    geometry.computeVertexNormals()
+    geometry.computeBoundingBox()
+    geometry.computeBoundingSphere()
+
+    if (poolMesh) {
+      poolMesh.removeFromParent()
+      poolMesh.geometry.dispose()
+    }
+    poolMesh = new THREE.Mesh(geometry, material)
+    poolMesh.name = `${reservoir.name}_pool`
+    poolMesh.renderOrder = waterOrder
+    poolMesh.castShadow = false
+    poolMesh.receiveShadow = true
+    poolMesh.matrixAutoUpdate = false
+    // It moves with the level, and the sheet is far larger than the lake.
+    poolMesh.frustumCulled = false
+    poolFromRoot.copy(rootInverse)
+    source.add(poolMesh)
+    floodReady = false
+    levelRise = 0
+    applyLevelRise()
+    console.info(
+      `库区水面 ${reservoir.name}：坝前水位 ${poolBase.toFixed(1)} m，最多可上涨 ${maxLevelRise.toFixed(1)} m`
+    )
+    return { base: poolBase, maxRise: maxLevelRise, bounds, seeds, root: source }
+  }
+
   const handle: ReservoirWaterHandle = {
     meshes,
     params: { color, rippleStrength, rippleScale, clarity },
+    setDam,
+    get levelRise() {
+      return levelRise
+    },
+    set levelRise(value: number) {
+      const limit = floodReady ? maxLevelRise : 0
+      levelRise = THREE.MathUtils.clamp(Number.isFinite(value) ? value : 0, 0, limit)
+      applyLevelRise()
+    },
+    get maxLevelRise() {
+      return floodReady ? maxLevelRise : 0
+    },
+    get floodReady() {
+      return floodReady
+    },
+    set floodReady(value: boolean) {
+      floodReady = value
+      if (!value) levelRise = 0
+      applyLevelRise()
+    },
     flowSpeed: 5,
     get speedByWidth() {
       return Number(speedByWidth.value) > 0.5
@@ -896,6 +1123,12 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
         mesh.geometry.dispose()
       }
       meshes.length = 0
+      if (poolMesh) {
+        poolMesh.removeFromParent()
+        poolMesh.geometry.dispose()
+        poolMesh = null
+      }
+      setFloodLevel(null)
       material.dispose()
       flowMaterial.dispose()
       uvMaterial.dispose()
