@@ -88,6 +88,61 @@ function collectMaterialsByName(root: THREE.Object3D): Map<string, TexturedMater
   return byName
 }
 
+/** Every texture the model's materials point at, each once. */
+export function collectModelTextures(root: THREE.Object3D): THREE.Texture[] {
+  const textures = new Set<THREE.Texture>()
+  root.traverse((object) => {
+    if (!isMesh(object)) return
+    for (const material of materialList(object)) {
+      if (!material) continue
+      for (const value of Object.values(material as unknown as Record<string, unknown>)) {
+        if ((value as THREE.Texture | null)?.isTexture === true) textures.add(value as THREE.Texture)
+      }
+    }
+  })
+  return [...textures]
+}
+
+/**
+ * Pairs every mesh of `fresh` with the meshes of `stale` drawn with a material
+ * of the same name, so one model can take over from the other a part at a
+ * time. Null unless both models pair up completely.
+ */
+export function pairModelParts(
+  fresh: THREE.Object3D,
+  stale: THREE.Object3D
+): Array<{ fresh: THREE.Mesh; stale: THREE.Mesh[] }> | null {
+  const staleByName = new Map<string, THREE.Mesh[]>()
+  let complete = true
+  stale.traverse((object) => {
+    if (!isMesh(object)) return
+    const name = Array.isArray(object.material) ? '' : object.material?.name
+    if (!name) {
+      complete = false
+      return
+    }
+    const list = staleByName.get(name)
+    if (list) list.push(object)
+    else staleByName.set(name, [object])
+  })
+  const parts: Array<{ fresh: THREE.Mesh; stale: THREE.Mesh[] }> = []
+  const used = new Set<string>()
+  fresh.traverse((object) => {
+    if (!isMesh(object)) return
+    const name = Array.isArray(object.material) ? '' : object.material?.name
+    const match = name ? staleByName.get(name) : undefined
+    if (!name || !match) {
+      complete = false
+      return
+    }
+    // Two fresh meshes with one material: the stale ones go with the first.
+    parts.push({ fresh: object, stale: used.has(name) ? [] : match })
+    used.add(name)
+  })
+  if (!complete || parts.length === 0 || used.size !== staleByName.size) return null
+  return parts
+}
+
 /**
  * Copy hi-res maps onto the live preview materials (same mesh stays put).
  * Returns how many map slots were replaced. Donor geometries are disposed;

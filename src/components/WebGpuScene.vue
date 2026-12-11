@@ -1,4 +1,6 @@
 <script setup lang="ts">
+// First, before the atmosphere library loads: see the file.
+import '../lib/IdleCallbackDeadline'
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import * as THREE from 'three/webgpu'
 import { ACESFilmicToneMapping } from 'three/webgpu'
@@ -93,12 +95,15 @@ import modelUrls from 'virtual:model-manifest'
 import { createTextureNode, preloadDamTextures, setDamKtx2Loader } from '../lib/DamTextureNode'
 import {
   HIRES_SWAP_DISTANCE,
+  collectModelTextures,
+  pairModelParts,
   swapToFullModel,
   mapPool,
   proxyUrlForModel,
   sortModelUrlsByPriority,
   upgradeMaterialMaps
 } from '../lib/ProgressiveModelLoad'
+import { createPacedTextureUploader, type PacedTextureUploader } from '../lib/PacedTextureUpload'
 import { createOrthoDrapeLayer, type OrthoDrapeLayer } from '../lib/ortho'
 
 const TREE_POINTS_URL = '/data/tree-points.json'
@@ -346,6 +351,8 @@ type ProgressiveSlot = {
   upgrading: boolean
 }
 let progressiveSlots: ProgressiveSlot[] = []
+/** Feeds the high-definition maps to the GPU a few megabytes per frame, before anything shows them. */
+let hdTextureUploader: PacedTextureUploader | null = null
 /** Placement + live knobs for the instanced tree field (GUI + rebuild). */
 const treeOptions = { ...DEFAULT_TREE_OPTIONS }
 let volumeCloud: VolumeCloudLayerHandle | null = null
@@ -1731,17 +1738,26 @@ function promoteHiResIfNeeded() {
     slot.hiRes = null
     slot.upgrading = true
     slot.needsUpgrade = false
-    try {
-      const replaced = upgradeMaterialMaps(slot.object, donor)
-      if (replaced === 0) {
-        console.warn(`高清贴图未匹配到材质: ${slot.url}`)
+    // The maps go to the GPU first, spread over many frames; swapping them in
+    // is then only a change of bindings.
+    const uploaded = hdTextureUploader?.upload(collectModelTextures(donor)) ?? Promise.resolve()
+    void uploaded.then(() => {
+      try {
+        if (disposed) {
+          disposeObjectResources(donor)
+          return
+        }
+        const replaced = upgradeMaterialMaps(slot.object, donor)
+        if (replaced === 0) {
+          console.warn(`高清贴图未匹配到材质: ${slot.url}`)
+        }
+      } catch (err) {
+        console.error(`高清贴图切换失败: ${slot.url}`, err)
+        disposeObjectResources(donor)
+      } finally {
+        slot.upgrading = false
       }
-    } catch (err) {
-      console.error(`高清贴图切换失败: ${slot.url}`, err)
-      disposeObjectResources(donor)
-    } finally {
-      slot.upgrading = false
-    }
+    })
   }
 
   if (
@@ -3507,16 +3523,31 @@ async function loadAllModels() {
     }
 
     // Full-detail terrain: load in the background, give it the same material
-    // rules, then drop the proxy. The swap is one frame, so there is no gap.
+    // rules, then drop the proxy. Each part takes over from the proxy's part in
+    // one frame, so there is no gap.
     for (const swap of fullModelSwaps) {
       void (async () => {
         try {
           const full = await loadModel(loader, swap.url, signal)
+          // Its maps reach the GPU over many frames; the proxy stays up meanwhile.
+          if (!disposed && !signal.aborted) await hdTextureUploader?.upload(collectModelTextures(full))
           if (disposed || signal.aborted) {
             disposeObjectResources(full)
             return
           }
           integrateModel(full, swap.url)
+          // A part per frame: the first draw of each uploads its geometry and
+          // sets up its material, too much for all of them in one frame.
+          const parts = pairModelParts(full, swap.proxy)?.filter((part) => part.fresh.visible)
+          if (parts) {
+            for (const part of parts) part.fresh.visible = false
+            for (const part of parts) {
+              await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+              if (disposed || signal.aborted) return
+              part.fresh.visible = true
+              for (const mesh of part.stale) mesh.visible = false
+            }
+          }
           swap.proxy.removeFromParent()
           disposeObjectResources(swap.proxy)
           console.info(`高清地形网格已替换：${modelNameFromUrl(swap.url)}`)
@@ -3577,6 +3608,8 @@ async function initScene() {
       reversedDepthBuffer: depthMode === 'reversed'
     })
     await renderer.init() // WebGPU 必须先异步初始化后才能渲染
+    // Dev-only ?hdUpload=direct: upload on first draw as before, to compare the stall.
+    if (devQuery?.get('hdUpload') !== 'direct') hdTextureUploader = createPacedTextureUploader(renderer)
 
     if (disposed) return
 
@@ -3716,6 +3749,12 @@ async function initScene() {
         setSpill: (value: boolean, immediate = false) => setSpillwayOpen(value, immediate),
         get spillway() { return spillway },
         get weather() { return weather },
+        get hdUpload() {
+          return {
+            pending: hdTextureUploader?.pending ?? 0,
+            slotsLeft: progressiveSlots.filter((slot) => slot.needsUpgrade || slot.upgrading).length
+          }
+        },
         setWeather: (kind: WeatherKind, immediate = false) => setWeather(kind, immediate),
         THREE,
         TSL,
@@ -3769,6 +3808,7 @@ async function initScene() {
           keepCameraAboveGround()
           nightLights?.update(camera)
           promoteHiResIfNeeded()
+          hdTextureUploader?.update()
           if (reservoirWater) reservoirWater.update(dt)
           updateWaterRise(dt)
           if (volumeCloud) volumeCloud.update(dt, camera.position.y)
@@ -3942,6 +3982,8 @@ onBeforeUnmount(() => {
     if (slot.hiRes) disposeObjectResources(slot.hiRes)
   }
   progressiveSlots = []
+  hdTextureUploader?.dispose()
+  hdTextureUploader = null
   materialIntervention = null
   clearTreeShade()
   dxTerrainGrade = null
