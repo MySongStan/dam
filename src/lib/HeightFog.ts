@@ -23,6 +23,12 @@ export function createHeightFog() {
   const sunDirection = uniform(new THREE.Vector3(0, 1, 0))
   /** 0 at night → 1 in daylight, scales the fog colour with the sky. */
   const daylight = uniform(1)
+  /**
+   * 1 = fog drawn, 0 = no fog. Switching the fog through this value instead of
+   * taking the node off the scene keeps every material's shader unchanged, so
+   * nothing has to be recompiled when the fog comes on.
+   */
+  const enabled = uniform(1)
 
   const factor = Fn(() => {
     const toFrag = positionWorld.sub(cameraPosition)
@@ -33,7 +39,7 @@ export function createHeightFog() {
     const lineIntegral = select(k.abs().greaterThan(1e-4), float(1).sub(exp(k.negate())).div(k), float(1))
     const camDensity = density.mul(exp(heightFalloff.negate().mul(cameraPosition.y.sub(baseHeight))))
     const amount = camDensity.mul(max(dist.sub(startDistance), 0)).mul(lineIntegral)
-    return float(1).sub(exp(amount.negate())).min(maxOpacity)
+    return float(1).sub(exp(amount.negate())).min(maxOpacity).mul(enabled)
   })()
 
   const color = Fn(() => {
@@ -56,7 +62,8 @@ export function createHeightFog() {
       sunColor,
       sunExponent,
       sunDirection,
-      daylight
+      daylight,
+      enabled
     }
   }
 }

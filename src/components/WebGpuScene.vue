@@ -1506,10 +1506,19 @@ const FOG_NEAR = 800
 const FOG_FAR = 14000
 /** Fog stays off until the pierce-in lands on the preset view. */
 let fogAllowed = false
+/** Dev only (`?fogSwitch=node`): the old switch, for comparing the stall it causes. */
+let fogByNodeSwap = false
 
 function clearSceneFog() {
   if (!scene) return
   scene.fog = null
+  if (heightFog && !fogByNodeSwap) {
+    // The height fog stays on the scene and is only switched off by value:
+    // taking the node away and putting it back makes every material rebuild
+    // its shader, which froze the page for seconds when the intro landed.
+    heightFog.params.enabled.value = 0
+    return
+  }
   ;(scene as unknown as { fogNode: unknown }).fogNode = null
 }
 
@@ -1519,7 +1528,9 @@ function applyFogForView() {
   // It replaces the flat-coloured distance fog, which washed out the frame.
   if (heightFog) {
     scene.fog = null
-    ;(scene as unknown as { fogNode: unknown }).fogNode = fogAllowed ? heightFog.node : null
+    const onScene = fogAllowed || !fogByNodeSwap
+    ;(scene as unknown as { fogNode: unknown }).fogNode = onScene ? heightFog.node : null
+    heightFog.params.enabled.value = fogAllowed ? 1 : 0
     return
   }
   if (!fogAllowed) {
@@ -2176,6 +2187,10 @@ function setupAtmosphere() {
   if (!scene || !renderer || !camera) return
 
   heightFog = createHeightFog()
+  // On the scene from the first frame, switched off by value until the intro
+  // lands, so materials compile once with the fog already in their shader.
+  heightFog.params.enabled.value = 0
+  if (!fogByNodeSwap) (scene as unknown as { fogNode: unknown }).fogNode = heightFog.node
   atmosphereContext = new AtmosphereContext()
   atmosphereContext.camera = camera
 
@@ -3599,6 +3614,7 @@ async function initScene() {
     // layers were fully shaded. Dev-only overrides: ?aa=msaa, ?depth=log|linear.
     const devQuery = import.meta.env.DEV ? new URLSearchParams(window.location.search) : null
     const depthMode = devQuery?.get('depth') ?? 'reversed'
+    fogByNodeSwap = devQuery?.get('fogSwitch') === 'node'
     useMsaa = devQuery?.get('aa') === 'msaa'
     renderer = new THREE.WebGPURenderer({
       antialias: useMsaa,
