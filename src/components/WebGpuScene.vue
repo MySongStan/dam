@@ -305,6 +305,8 @@ const CLOUD_NIGHT_LIGHT = new THREE.Color(0.011, 0.015, 0.024)
 /** Radiance of the moon's light as the water mirrors it. */
 const MOON_GLITTER = new THREE.Color(0.05, 0.065, 0.1)
 const MOON_LIGHT_INTENSITY = 0.05
+/** Sine of the moon's height above the horizon from which it gives its full light. */
+const MOON_FULL_LIGHT_SIN_ELEVATION = 0.12
 const nightLighting = { enabled: true, intensity: 1 }
 /** Hour the night view shows, and the hour to go back to when it is left. */
 const NIGHT_VIEW_HOUR = 21
@@ -1969,11 +1971,20 @@ function applySunIntensity() {
   const night = 1 - THREE.MathUtils.smoothstep(sinElevation, -0.14, -0.01)
   if (nightSky) nightSky.amount.value = night
   if (nightFill) nightFill.intensity = night * NIGHT_FILL_INTENSITY
+  // The moon is a full one, so it stands opposite the sun: it rises as the sun
+  // sets, is highest at midnight and sets at dawn. The time of day moves both.
+  const moonDirection = weatherState.moonDirection.value as THREE.Vector3
+  worldFromECEF.copy(atmosphereContext.matrixWorldToECEF.value as THREE.Matrix4).invert()
+  moonDirection
+    .copy(atmosphereContext.sunDirectionECEF.value as THREE.Vector3)
+    .transformDirection(worldFromECEF)
+    .negate()
+  const moonUp = THREE.MathUtils.smoothstep(moonDirection.y, 0, MOON_FULL_LIGHT_SIN_ELEVATION)
   if (moonLight) {
     // No moonlight to speak of gets through rain cloud.
     const clear = 1 - 0.75 * Number(weatherState.skyMist.value)
-    moonLight.intensity = night * MOON_LIGHT_INTENSITY * clear
-    moonLight.position.copy(weatherState.moonDirection.value as THREE.Vector3).multiplyScalar(9000)
+    moonLight.intensity = night * MOON_LIGHT_INTENSITY * clear * moonUp
+    moonLight.position.copy(moonDirection).multiplyScalar(9000)
   }
   weatherState.night.value = night
   nightLights?.setAmbient(
@@ -1985,7 +1996,7 @@ function applySunIntensity() {
   if (volumeCloud) {
     ;(volumeCloud.params.nightLight.value as THREE.Color).copy(CLOUD_NIGHT_LIGHT).multiplyScalar(night)
   }
-  ;(weatherState.moonLight.value as THREE.Color).copy(MOON_GLITTER).multiplyScalar(night)
+  ;(weatherState.moonLight.value as THREE.Color).copy(MOON_GLITTER).multiplyScalar(night * moonUp)
   const lampsOn = 1 - THREE.MathUtils.smoothstep(sinElevation, -0.03, 0.06)
   nightLights?.setOn(lampsOn)
   // The road highlight comes on with the lamps and is off by day.

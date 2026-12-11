@@ -41,7 +41,7 @@ const SKY_MOON_LIFT = 0.6
  */
 const MOON_RADIUS = (0.9 * Math.PI) / 180
 /** Radiance of the middle of the disc: bright enough to bloom a little. */
-const MOON_RADIANCE = 1.6
+const MOON_RADIANCE = 0.2
 /** Colour of the disc: ivory, against the blue of the sky. */
 const MOON_COLOR = [1, 0.96, 0.88] as const
 /** Brightness of the rim of the disc as a share of its middle. */
@@ -49,14 +49,14 @@ const MOON_LIMB = 0.72
 /** Width of the soft edge of the disc, as a share of its radius (about a pixel). */
 const MOON_EDGE = 0.07
 /** How much darker the maria (the grey patches of the face) are, as a share. */
-const MOON_MARE = 0.26
+const MOON_MARE = 0.45
 /** Patches across the disc: 1 is one light-and-dark pair from rim to rim. */
 const MOON_MARE_SCALE = 1.4
 /** The tight glow round the disc: radiance at the rim, and the angle (radians) over which it falls to 1/e. */
-const MOON_GLOW = 0.14
+const MOON_GLOW = 0.05
 const MOON_GLOW_WIDTH = 0.014
 /** The wide halo that lightens the sky round the moon: radiance at the moon, and its 1/e angle (about 10°). */
-const MOON_HALO = 0.03
+const MOON_HALO = 0.022
 const MOON_HALO_WIDTH = 0.17
 /** Colour of the glow and the halo: moonlight scattered by the air. */
 const MOON_HAZE_COLOR = [0.62, 0.76, 1] as const
