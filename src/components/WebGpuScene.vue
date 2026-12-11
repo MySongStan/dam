@@ -34,7 +34,7 @@ import {
   type NightLamp,
   type NightLightsHandle
 } from '../lib/NightLights'
-import { createNightSky } from '../lib/NightSky'
+import { createNightSky, moonPhaseOnDay, moonShine } from '../lib/NightSky'
 import { collectPavements } from '../lib/RoadHighlight'
 import { WEATHER_KINDS, createWeather, type WeatherHandle, type WeatherKind } from '../lib/Weather'
 import { weatherState } from '../lib/WeatherState'
@@ -329,6 +329,15 @@ const MOON_GLITTER = new THREE.Color(0.05, 0.065, 0.1)
 const MOON_LIGHT_INTENSITY = 0.05
 /** Sine of the moon's height above the horizon from which it gives its full light. */
 const MOON_FULL_LIGHT_SIN_ELEVATION = 0.12
+/**
+ * The moon's phase: 0 new, 0.25 first quarter, 0.5 full, 0.75 last quarter.
+ * It follows the date unless a phase has been set by hand.
+ */
+let moonPhaseFollowsDate = true
+let moonPhaseByHand = 0.5
+/** Share of the night's light on the land, and on the clouds, that is left with no moon. */
+const MOONLESS_AMBIENT = 0.75
+const MOONLESS_CLOUD_LIGHT = 0.7
 const nightLighting = { enabled: true, intensity: 1 }
 /** Hour the night view shows, and the hour to go back to when it is left. */
 const NIGHT_VIEW_HOUR = 21
@@ -2055,6 +2064,17 @@ function setNightMode(value: boolean) {
   }
 }
 
+function currentMoonPhase(): number {
+  return moonPhaseFollowsDate ? moonPhaseOnDay(atmosphereDayOfYear) : moonPhaseByHand
+}
+
+/** Sets the moon's phase by hand (0 new, 0.5 full, 1 new again); null hands it back to the date. */
+function setMoonPhase(phase: number | null) {
+  moonPhaseFollowsDate = phase === null
+  if (phase !== null) moonPhaseByHand = THREE.MathUtils.clamp(phase, 0, 1)
+  applySunIntensity()
+}
+
 function applySunIntensity() {
   if (!atmosphereContext || !atmosphereLight) return
   const sinElevation = worldUpECEF
@@ -2066,15 +2086,24 @@ function applySunIntensity() {
   const night = 1 - THREE.MathUtils.smoothstep(sinElevation, -0.14, -0.01)
   if (nightSky) nightSky.amount.value = night
   if (nightFill) nightFill.intensity = night * NIGHT_FILL_INTENSITY
-  // The moon is a full one, so it stands opposite the sun: it rises as the sun
-  // sets, is highest at midnight and sets at dawn. The time of day moves both.
+  // The moon stands opposite the sun whatever its phase, so there is one in
+  // every night: it rises as the sun sets, is highest at midnight and sets at
+  // dawn. The time of day moves both; its phase and its light follow the date.
   const moonDirection = weatherState.moonDirection.value as THREE.Vector3
   worldFromECEF.copy(atmosphereContext.matrixWorldToECEF.value as THREE.Matrix4).invert()
   moonDirection
     .copy(atmosphereContext.sunDirectionECEF.value as THREE.Vector3)
     .transformDirection(worldFromECEF)
     .negate()
-  const moonUp = THREE.MathUtils.smoothstep(moonDirection.y, 0, MOON_FULL_LIGHT_SIN_ELEVATION)
+  const moonPhase = currentMoonPhase()
+  const shine = moonShine(moonPhase)
+  if (nightSky) {
+    nightSky.setPhase(moonPhase)
+    ;(nightSky.pole.value as THREE.Vector3).set(0, 0, 1).transformDirection(worldFromECEF)
+  }
+  // What the moon gives: nothing until it is up, and less the less of it is lit.
+  const moonUp =
+    shine * THREE.MathUtils.smoothstep(moonDirection.y, 0, MOON_FULL_LIGHT_SIN_ELEVATION)
   if (moonLight) {
     // No moonlight to speak of gets through rain cloud.
     const clear = 1 - 0.75 * Number(weatherState.skyMist.value)
@@ -2085,11 +2114,17 @@ function applySunIntensity() {
   nightLights?.setAmbient(
     nightAmbient
       .copy(NIGHT_AMBIENT)
-      .multiplyScalar(night * (1 - 0.55 * Number(weatherState.skyMist.value)))
+      .multiplyScalar(
+        night *
+          (1 - 0.55 * Number(weatherState.skyMist.value)) *
+          THREE.MathUtils.lerp(MOONLESS_AMBIENT, 1, shine)
+      )
   )
   // Clouds have only the sun for light: at night they get a little of the moon's.
   if (volumeCloud) {
-    ;(volumeCloud.params.nightLight.value as THREE.Color).copy(CLOUD_NIGHT_LIGHT).multiplyScalar(night)
+    ;(volumeCloud.params.nightLight.value as THREE.Color)
+      .copy(CLOUD_NIGHT_LIGHT)
+      .multiplyScalar(night * THREE.MathUtils.lerp(MOONLESS_CLOUD_LIGHT, 1, shine))
   }
   ;(weatherState.moonLight.value as THREE.Color).copy(MOON_GLITTER).multiplyScalar(night * moonUp)
   const lampsOn = 1 - THREE.MathUtils.smoothstep(sinElevation, -0.03, 0.06)
@@ -2816,6 +2851,28 @@ function setupDebugPanel() {
     .add(params, 'dayOfYear', 1, daysInYear(ATMOSPHERE_YEAR), 1)
     .name('日期（第几天）')
     .onChange((value) => setAtmosphereDay(value))
+  // Both controls show the moon as it is, so the phase moves with the date
+  // while it follows it, and moving the phase by hand unticks the box.
+  const moonParams = {
+    get followDate() {
+      return moonPhaseFollowsDate
+    },
+    set followDate(value: boolean) {
+      setMoonPhase(value ? null : currentMoonPhase())
+    },
+    get phase() {
+      return currentMoonPhase()
+    },
+    set phase(value: number) {
+      setMoonPhase(value)
+    }
+  }
+  atmosphereFolder.add(moonParams, 'followDate').name('月相跟随日期').listen()
+  atmosphereFolder
+    .add(moonParams, 'phase', 0, 1, 0.01)
+    .name('月相（0.5 满月）')
+    .decimals(2)
+    .listen()
   atmosphereFolder
     .add(nightMode, 'value')
     .name('夜景模式（21 点）')
@@ -3902,6 +3959,16 @@ async function initScene() {
           rebuildPipelineOutput()
         },
         setTime: (h: number) => setAtmosphereTime(h),
+        setDay: (day: number) => setAtmosphereDay(day),
+        setMoonPhase: (phase: number | null) => setMoonPhase(phase),
+        get moon() {
+          return {
+            phase: currentMoonPhase(),
+            followsDate: moonPhaseFollowsDate,
+            shine: moonShine(currentMoonPhase()),
+            direction: (weatherState.moonDirection.value as THREE.Vector3).clone()
+          }
+        },
         setSeason: (id: string) => setTreeSeason(id, 0),
         rebuild: () => rebuildPipelineOutput()
       }

@@ -18,8 +18,10 @@ import {
   smoothstep,
   step,
   uniform,
+  vec2,
   vec3
 } from 'three/tsl'
+import * as THREE from 'three/webgpu'
 import { weatherState } from './WeatherState'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- TSL nodes are untyped at this level
@@ -40,29 +42,83 @@ const SKY_MOON_LIFT = 0.6
  * field of view that is a dot, so it is drawn larger.
  */
 const MOON_RADIUS = (0.9 * Math.PI) / 180
-/** Radiance of the middle of the disc: bright enough to bloom a little. */
-const MOON_RADIANCE = 0.2
+/**
+ * Radiance of the sunlit face where the sun stands high over it: a light grey
+ * in the picture, well under white, so that the patches of the face show.
+ */
+const MOON_RADIANCE = 0.13
 /** Colour of the disc: ivory, against the blue of the sky. */
 const MOON_COLOR = [1, 0.96, 0.88] as const
-/** Brightness of the rim of the disc as a share of its middle. */
+/** Brightness of the sunlit face where the sun is at its horizon, as a share of where it is overhead. */
 const MOON_LIMB = 0.72
 /** Width of the soft edge of the disc, as a share of its radius (about a pixel). */
 const MOON_EDGE = 0.07
 /** How much darker the maria (the grey patches of the face) are, as a share. */
-const MOON_MARE = 0.45
+const MOON_MARE = 0.5
 /** Patches across the disc: 1 is one light-and-dark pair from rim to rim. */
-const MOON_MARE_SCALE = 1.4
-/** The tight glow round the disc: radiance at the rim, and the angle (radians) over which it falls to 1/e. */
-const MOON_GLOW = 0.05
+const MOON_MARE_SCALE = 1
+/** Where in the noise the face is taken from: picked for a few broad seas and a bright rim. */
+const MOON_MARE_PLACE = [7.7, 4.2, 9.1] as const
+/**
+ * The moon is a ball lit from one side. The sunlit part comes up to its full
+ * brightness over this much of the cosine of the sun's angle past the line
+ * where its day ends: 1 would be a matt ball, near 0 a cut-out.
+ */
+const MOON_TERMINATOR = 0.3
+/**
+ * Radiance of the dark part of the disc under a new moon, lit by the earth;
+ * it goes as the moon fills. Just enough to tell the dark limb from the sky.
+ * The glow below lies over the dark part too, as it does over the sky round it.
+ */
+const MOON_EARTHSHINE = 0.004
+const MOON_EARTHSHINE_COLOR = [0.7, 0.82, 1] as const
+/**
+ * The tight glow round the disc, the wide halo round that and the lift of the
+ * whole sky on the moon's side are for a full moon; all three follow the
+ * moon's light (see moonShine).
+ * The glow: radiance at the rim, and the angle (radians) over which it falls to 1/e.
+ */
+const MOON_GLOW = 0.012
 const MOON_GLOW_WIDTH = 0.014
-/** The wide halo that lightens the sky round the moon: radiance at the moon, and its 1/e angle (about 10°). */
-const MOON_HALO = 0.022
+/** The halo: radiance at the moon, and its 1/e angle (about 10°). */
+const MOON_HALO = 0.012
 const MOON_HALO_WIDTH = 0.17
 /** Colour of the glow and the halo: moonlight scattered by the air. */
 const MOON_HAZE_COLOR = [0.62, 0.76, 1] as const
-/** Stars are gone within the first angle (radians) of the moon and back in full by the second. */
+/**
+ * Stars are gone within the first angle (radians) of the moon and back in
+ * full by the second under a full moon, by the third under a new one.
+ */
 const MOON_STAR_FADE_NEAR = 0.03
 const MOON_STAR_FADE_FAR = 0.4
+const MOON_STAR_FADE_NEW = 0.06
+
+/** Days from one new moon to the next. */
+const MOON_MONTH_DAYS = 29.53
+/**
+ * A day of the year (1 = January 1) on which the moon is new. Not the real
+ * calendar's: the scene's moon keeps its own, set so that the date the scene
+ * opens on has a moon a few days short of full.
+ */
+const MOON_NEW_DAY = 305.5
+/** Power on the lit share of the disc that gives the moon's light: a half moon gives well under half a full one's. */
+const MOON_SHINE_POWER = 1.5
+
+/** The moon's phase on a day of the year: 0 new, 0.25 first quarter, 0.5 full, 0.75 last quarter, 1 new again. */
+export function moonPhaseOnDay(dayOfYear: number): number {
+  const months = (dayOfYear - MOON_NEW_DAY) / MOON_MONTH_DAYS
+  return months - Math.floor(months)
+}
+
+/** Share of the moon's disc that is lit at a phase: 0 new, 1 full. */
+export function moonLitShare(phase: number): number {
+  return 0.5 - 0.5 * Math.cos(2 * Math.PI * phase)
+}
+
+/** The moon's light at a phase, as a share of a full moon's. */
+export function moonShine(phase: number): number {
+  return Math.pow(moonLitShare(phase), MOON_SHINE_POWER)
+}
 
 /**
  * A class of stars. Space is cut into cubes, `scale` of them to the radius of
@@ -114,14 +170,36 @@ const MILKY_WAY_STARS = 2
 
 /**
  * What the sky shows once the sun is gone: a deep blue that is lighter toward
- * the horizon and on the moon's side, the moon with its glow and halo, stars
- * of three sizes that twinkle, and the Milky Way. The atmosphere model draws
+ * the horizon and on the moon's side, the moon at its phase with its glow and
+ * halo, stars of three sizes that twinkle, and the Milky Way. The atmosphere model draws
  * the day sky and is black at night; this is added to it as part of the
  * background. Clouds and mist are drawn over it elsewhere.
  */
 export function createNightSky() {
   /** 0 by day, 1 in full night. */
   const amount = uniform(0)
+  /**
+   * The north pole of the sky, unit length: the moon's face and its lit side
+   * are set square to it, so both turn through the night as the real ones do.
+   */
+  const skyPole = uniform(new THREE.Vector3(0, 0, 1))
+  /**
+   * Where the sun stands as seen from the moon's disc: x toward the west along
+   * the moon's path, y toward the viewer. Unit length; (0, 1) is a full moon.
+   */
+  const sunOnDisc = uniform(new THREE.Vector2(0, 1))
+  /** The moon's light as a share of a full moon's. */
+  const shine = uniform(1)
+  /** The earth's light on the moon's dark part as a share of what a new moon gets: gone by the half moon. */
+  const earthshine = uniform(0)
+
+  /** Sets the phase: 0 new, 0.25 first quarter (lit on the west side), 0.5 full, 0.75 last quarter, 1 new. */
+  const setPhase = (phase: number) => {
+    const angle = 2 * Math.PI * phase
+    ;(sunOnDisc.value as THREE.Vector2).set(Math.sin(angle), -Math.cos(angle))
+    shine.value = moonShine(phase)
+    earthshine.value = (1 - moonLitShare(phase)) ** 2
+  }
 
   /** Three random numbers in 0..1 for a cube of space (Hoskins' hash without sine: steady on every GPU). */
   const cellRandom = (cell: SkyNode): SkyNode => {
@@ -183,40 +261,60 @@ export function createNightSky() {
     const moonUp = smoothstep(-0.12, 0.04, moon.y).toVar()
 
     const sky = mix(vec3(...SKY_HORIZON), vec3(...SKY_ZENITH), pow(up, SKY_FALLOFF)).mul(
-      pow(towardMoon.mul(0.5).add(0.5), 2).mul(moonUp).mul(SKY_MOON_LIFT).add(1)
+      pow(towardMoon.mul(0.5).add(0.5), 2).mul(moonUp).mul(shine).mul(SKY_MOON_LIFT).add(1)
     )
 
-    // The moon: a disc that dims a little toward its rim, with the grey
-    // patches of its face.
+    // The moon: a ball seen as a disc, with the grey patches of its face.
     const r = moonAngle.div(MOON_RADIUS).toVar()
     const disc = float(1).sub(smoothstep(1 - MOON_EDGE, 1, r))
-    const limb = mix(MOON_LIMB, 1, saturate(float(1).sub(r.mul(r))).sqrt())
-    // Where on the disc: two axes across the line to the moon. The small
-    // offset keeps them defined with the moon straight overhead.
-    const moonRight = normalize(cross(vec3(0, 1, 0), moon).add(vec3(1e-4, 0, 0)))
-    const moonTop = cross(moon, moonRight)
-    const onDisc = vec3(dot(direction, moonRight), dot(direction, moonTop), 0).div(MOON_RADIUS)
-    const patches = mx_noise_float(onDisc.mul(MOON_MARE_SCALE).add(vec3(0, 0, 5.3))).add(
-      mx_noise_float(onDisc.mul(MOON_MARE_SCALE * 2.3).add(vec3(0, 0, 11.7))).mul(0.5)
+    // Where on the ball: west along the moon's path across the sky, toward
+    // the sky's north pole, and toward the viewer.
+    const moonWest = normalize(cross(moon, skyPole))
+    const moonNorth = cross(moonWest, moon)
+    const across = vec2(dot(direction, moonWest), dot(direction, moonNorth)).div(MOON_RADIUS)
+    const toward = saturate(float(1).sub(r.mul(r))).sqrt()
+    const onBall = vec3(across, toward).toVar()
+    const patches = mx_noise_float(onBall.mul(MOON_MARE_SCALE).add(vec3(...MOON_MARE_PLACE))).add(
+      mx_noise_float(onBall.mul(MOON_MARE_SCALE * 2.3).add(vec3(0, 0, 11.7))).mul(0.5)
     )
-    const face = float(1).sub(smoothstep(-0.05, 0.45, patches).mul(MOON_MARE))
+    const face = float(1).sub(smoothstep(-0.3, 0.15, patches).mul(MOON_MARE))
+    // The phase: the sun lights the half of the ball that faces it, and the
+    // line where that half ends, seen from here, is half an ellipse. The lit
+    // part dims toward that line and, a little, toward the rim.
+    const sunHeight = onBall.x.mul(sunOnDisc.x).add(onBall.z.mul(sunOnDisc.y)).toVar()
+    const lit = smoothstep(0, MOON_TERMINATOR, sunHeight).toVar()
     // Nothing of the disc or its glow below the horizon, where the far ground would be.
     const aboveHorizon = smoothstep(-0.02, 0.01, direction.y)
-    const moonDisc = vec3(...MOON_COLOR).mul(
-      disc.mul(limb).mul(face).mul(aboveHorizon).mul(MOON_RADIANCE)
-    )
+    const moonDisc = mix(
+      vec3(...MOON_EARTHSHINE_COLOR).mul(earthshine.mul(MOON_EARTHSHINE)),
+      vec3(...MOON_COLOR).mul(mix(MOON_LIMB, 1, saturate(sunHeight).sqrt()).mul(MOON_RADIANCE)),
+      lit
+    ).mul(disc.mul(face).mul(aboveHorizon))
+    // The sunlit part hides the sky behind it. The real one is so much
+    // brighter than the air's glow in front of it that the glow is lost; this
+    // one is not, and the blue of the sky would tint it.
+    const behindMoon = float(1).sub(disc.mul(lit).mul(aboveHorizon))
     // Around it: a tight glow at the rim and a wide halo that lifts the sky.
     const glow = exp(max(moonAngle.sub(MOON_RADIUS), 0).div(-MOON_GLOW_WIDTH))
       .mul(aboveHorizon)
       .mul(MOON_GLOW)
     const halo = exp(moonAngle.div(-MOON_HALO_WIDTH)).mul(moonUp).mul(MOON_HALO)
-    const moonHaze = vec3(...MOON_HAZE_COLOR).mul(glow.add(halo))
+    const moonHaze = vec3(...MOON_HAZE_COLOR).mul(glow.add(halo).mul(shine))
 
     // Stars and the Milky Way thin out toward the horizon, where the air is
-    // thick, and drown in the light around the moon.
+    // thick, and drown in the light around the moon: fewer of them the less
+    // of it is lit, but never those behind the disc.
     const starry = smoothstep(STAR_HORIZON_LOW, STAR_HORIZON_HIGH, direction.y)
       .mul(
-        mix(float(1), smoothstep(MOON_STAR_FADE_NEAR, MOON_STAR_FADE_FAR, moonAngle), moonUp)
+        mix(
+          float(1),
+          smoothstep(
+            MOON_STAR_FADE_NEAR,
+            mix(MOON_STAR_FADE_NEW, MOON_STAR_FADE_FAR, shine),
+            moonAngle
+          ),
+          moonUp
+        )
       )
       .toVar()
 
@@ -240,11 +338,12 @@ export function createNightSky() {
 
     const night = sky
       .add(moonHaze)
+      .mul(behindMoon)
       .add(moonDisc)
       .add(vec3(...MILKY_WAY_COLOR).mul(milkyWay.mul(MILKY_WAY_RADIANCE)).add(stars).mul(starry))
     // By day this is nothing at all, whatever the terms above come to.
     return amount.greaterThan(0).select(night.mul(amount), vec3(0))
   })()
 
-  return { node, amount }
+  return { node, amount, pole: skyPole, setPhase }
 }
