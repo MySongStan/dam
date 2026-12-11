@@ -28,6 +28,7 @@ import {
   vec4
 } from 'three/tsl'
 import { getSplitScalarIlluminance, type AtmosphereContext } from '@takram/three-atmosphere/webgpu'
+import { weatherState } from './WeatherState'
 
 export const VOLUME_CLOUD_LAYER = 2
 
@@ -62,6 +63,15 @@ export interface VolumeCloudLayerParams {
   brightness: ReturnType<typeof uniform>
   /** Strength of the bright rim on clouds seen against the sun; 0 turns it off. */
   silverLining: ReturnType<typeof uniform>
+  /**
+   * Light the clouds have at night, as a colour: radiance added to their sky
+   * light, so that with the sun gone they show as faintly moonlit grey-blue
+   * shapes instead of black cut-outs. A cloud top comes out about this bright
+   * and a base a fifth of it; thin cloud right by the moon gains up to twice
+   * this again (see NIGHT_MOON_RIM). Not scaled by `brightness`. Black (the default)
+   * leaves the clouds exactly as they are by day; the scene sets it at night.
+   */
+  nightLight: ReturnType<typeof uniform>
 }
 
 export interface VolumeCloudLayerHandle {
@@ -183,6 +193,19 @@ const SCATTER_GAIN = 1.9
  */
 const SILVER_LINING_ANISOTROPY = 0.85
 const SILVER_LINING_WEIGHT = 0.35
+/**
+ * Moonlight through the thin parts of a cloud, as a multiple of `nightLight`
+ * for an even spread of it over all directions: the pale rim of a cloud that
+ * stands near the moon. NIGHT_MOON_ANISOTROPY is how tightly it gathers round
+ * the moon (at 0.6: ten times the even spread at the moon, as much as it at
+ * 60 degrees, next to nothing opposite). It takes no samples toward the moon,
+ * so it follows where a cloud is in the sky and how thin it is there, not
+ * which of its sides faces the moon. 0 turns it off.
+ */
+const NIGHT_MOON_RIM = 0.2
+const NIGHT_MOON_ANISOTROPY = 0.6
+/** Meters of full-density cloud that dim that rim light to 1/e: it only shows on the wisps and edges. */
+const NIGHT_RIM_DEPTH = 60
 /** Clouds dissolve into the sky behind them over this distance scale. */
 const HAZE_DISTANCE = 60000
 /** Low: most of the ground under a deck this size is in its shadow. */
@@ -295,6 +318,7 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
   const detail = uniform(0.6)
   const brightness = uniform(1)
   const silverLining = uniform(1)
+  const nightLight = uniform(new THREE.Color(0, 0, 0))
   /** 1 while the mesh is visible. Hidden clouds must not block the sun either. */
   const shown = uniform(1)
 
@@ -443,9 +467,11 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
       ).toConst()
       const sunLight = illuminance.get('direct').mul(brightness).toVar()
       // Integrated over the sphere; 1 / 4π is the isotropic phase function.
+      // The night light joins it: at night it is all the sky light there is.
       const skyLight = illuminance
         .get('indirect')
         .mul(brightness.mul(1 / (4 * Math.PI)))
+        .add(nightLight)
         .toVar()
       const sunDirection = matrixECEFToWorld.mul(vec4(sunDirectionECEF, 0)).xyz.toVar()
       // Light bounced off the terrain keeps the cloud bases from going black.
@@ -477,6 +503,16 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
           attenuation: 0.4 ** octave
         }
       })
+
+      // Moonlight scattered forward through thin cloud, by how near the moon
+      // the ray looks. Black by day, like the night light it is a share of.
+      const moonRim = nightLight
+        .mul(
+          henyeyGreenstein(dot(rayDirection, weatherState.moonDirection), NIGHT_MOON_ANISOTROPY).mul(
+            4 * Math.PI * NIGHT_MOON_RIM
+          )
+        )
+        .toVar()
 
       const segment = min(tFar.sub(tNear), MAX_MARCH).toVar()
       const coarseStep = segment.div(steps).toVar()
@@ -625,6 +661,7 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
             .mul(sunScatter)
             .add(skyLight.mul(skyVisibility))
             .add(groundLight.mul(groundVisibility))
+            .add(moonRim.mul(exp(local.mul(-NIGHT_RIM_DEPTH))))
 
           // Energy-conserving integration over the step.
           const stepTransmittance = exp(stepAmount.mul(extinctionScale).mul(fineStep).negate())
@@ -675,7 +712,7 @@ export function createVolumeCloudLayer(options: VolumeCloudLayerOptions): Volume
   return {
     mesh,
     material,
-    params: { coverage, density, detail, brightness, silverLining },
+    params: { coverage, density, detail, brightness, silverLining, nightLight },
     wind,
     sunVisibility,
     viewTransmittance,

@@ -5,12 +5,9 @@ import {
   cameraPosition,
   cameraViewMatrix,
   cos,
-  cross,
-  dFdx,
-  dFdy,
-  dot,
   exp,
   float,
+  floor,
   fract,
   getViewPosition,
   instancedBufferAttribute,
@@ -19,7 +16,6 @@ import {
   mix,
   mrt,
   mx_noise_float,
-  normalize,
   pow,
   saturate,
   screenUV,
@@ -27,10 +23,13 @@ import {
   smoothstep,
   uniform,
   uv,
+  varying,
   vec2,
   vec3,
   vec4
 } from 'three/tsl'
+import { createWeatherGround } from './WeatherGround'
+import { weatherState } from './WeatherState'
 
 /**
  * Weather: clear, rain, snow, fog, wind.
@@ -41,10 +40,13 @@ import {
  * seconds. The scene reads them every frame and applies those that belong to
  * things it owns (clouds, sun, trees, water); the rest is drawn here:
  *
- * - rain, snow and wind-blown leaves: points in a box that travels with the camera;
- * - wet ground and lying snow: a screen pass over the finished scene, from
- *   its depth and its surface colours, so every surface gets them alike;
+ * - rain, snow and wind-blown leaves: points in boxes that travel with the camera;
+ * - wet ground, puddles and lying snow: a screen pass over the finished scene
+ *   (`WeatherGround.ts`), so every surface gets them alike;
  * - mist: a second screen pass, after the clouds, so the sky mists over too.
+ *
+ * What a material has to know to play along (rain on the lake, snow on the
+ * trees) is published in `WeatherState.ts`.
  */
 
 export type WeatherKind = 'clear' | 'rain' | 'snow' | 'fog' | 'wind'
@@ -62,6 +64,8 @@ export interface WeatherAmounts {
   overcast: number
   /** Multiplier on the clouds' own brightness. */
   cloudLight: number
+  /** Multiplier on how dense the clouds are: rain cloud is a closed, heavy sheet. */
+  cloudDensity: number
   /** Share of direct sunlight that reaches the ground. */
   sun: number
   /** Multiplier on the light from the sky. */
@@ -91,6 +95,7 @@ export interface WeatherAmounts {
 const CLEAR: WeatherAmounts = {
   overcast: 0,
   cloudLight: 1,
+  cloudDensity: 1,
   sun: 1,
   sky: 1,
   mist: 0,
@@ -111,27 +116,29 @@ const WEATHER: Record<WeatherKind, WeatherAmounts> = {
   rain: {
     ...CLEAR,
     overcast: 1,
-    cloudLight: 0.42,
-    sun: 0.16,
-    sky: 0.8,
-    mist: 1.3e-4,
-    skyMist: 0.5,
-    mistLight: 0.85,
+    cloudLight: 0.3,
+    cloudDensity: 1.9,
+    sun: 0.1,
+    sky: 1.9,
+    mist: 1.5e-4,
+    skyMist: 0.74,
+    mistLight: 0.8,
     wind: 0.4,
     rain: 1,
     wet: 1,
-    ripple: 1.9
+    ripple: 1.6
   },
   snow: {
     ...CLEAR,
     overcast: 1,
-    cloudLight: 0.6,
-    sun: 0.16,
-    sky: 0.8,
-    mist: 2.2e-4,
-    skyMist: 0.62,
+    cloudLight: 0.55,
+    cloudDensity: 1.7,
+    sun: 0.14,
+    sky: 1.7,
+    mist: 2.4e-4,
+    skyMist: 0.82,
     mistLight: 1.15,
-    wind: 0.2,
+    wind: 0.18,
     snow: 1,
     snowCover: 1,
     ripple: 0.8
@@ -140,8 +147,9 @@ const WEATHER: Record<WeatherKind, WeatherAmounts> = {
     ...CLEAR,
     overcast: 0.6,
     cloudLight: 0.75,
+    cloudDensity: 1.2,
     sun: 0.3,
-    sky: 0.8,
+    sky: 1.2,
     mist: 7.5e-4,
     skyMist: 0.86,
     mistFalloff: 1 / 420,
@@ -162,13 +170,34 @@ const WEATHER: Record<WeatherKind, WeatherAmounts> = {
 /** Seconds for an amount to cover most of the way to its new value. */
 const EASE_SECONDS = 2.2
 /** Snow builds up and melts, and ground wets and dries, more slowly than the sky changes. */
-const SLOW_EASE_SECONDS: Partial<Record<keyof WeatherAmounts, number>> = { snowCover: 7, wet: 4 }
+const SLOW_EASE_SECONDS: Partial<Record<keyof WeatherAmounts, number>> = { snowCover: 14, wet: 5 }
 
 /** Height of the valley floor, where the mist is thickest. */
 const MIST_BASE_HEIGHT = 2250
 /** Radiance of mist on an overcast day, before the scene's exposure. */
 const MIST_DAY_COLOR = new THREE.Color(0.118, 0.128, 0.142)
 const MIST_NIGHT_COLOR = new THREE.Color(0.006, 0.008, 0.013)
+
+/** A point's speed is a whole number of these parts of the layer's speed … */
+const SPEED_UNIT = 8
+/** … from this many parts … */
+const SPEED_SLOWEST = 6
+/** … in this many steps (6/8 to 10/8). */
+const SPEED_STEPS = 5
+/** Size of the sheets rain and snow come in, as 1/metres. */
+const SHEET_SCALE = 0.022
+/** Share of the rain or snow left between two sheets. */
+const SHEET_THIN = 0.3
+/** A point drawn wider than it is, is at least this faint. */
+const MIN_COVER = 0.1
+/** Brightness of a drop or a flake relative to the grey sky that lights it. */
+const PARTICLE_LIGHT = 3.2
+/** Speed of the air in a gale, m/s. */
+const GALE_SPEED = 16
+/** Speed at which rain falls, m/s. */
+const RAIN_SPEED = 10
+/** Speed at which snow falls, m/s. */
+const SNOW_SPEED = 1.3
 
 type ShaderNode = any // eslint-disable-line @typescript-eslint/no-explicit-any
 
@@ -211,16 +240,21 @@ export function createWeather(options: { reversedDepth: boolean }): WeatherHandl
 
   const cameraWorld = uniform(new THREE.Matrix4())
   const projectionInverse = uniform(new THREE.Matrix4())
+  const eye = uniform(new THREE.Vector3())
   const pixelAngle = uniform(0.001)
-  const time = uniform(0)
-  const wet = uniform(0)
-  const snowCover = uniform(0)
+  const time = weatherState.time
   const mist = uniform(0)
-  const skyMist = uniform(0)
   const mistFalloff = uniform(CLEAR.mistFalloff)
-  const mistColor = uniform(new THREE.Color())
+  const mistColor = weatherState.skyColor
+  const skyMist = weatherState.skyMist
   const particleLight = uniform(new THREE.Color())
   const windVector = new THREE.Vector3()
+  const ground = createWeatherGround({
+    reversedDepth: options.reversedDepth,
+    cameraWorld,
+    projectionInverse,
+    eye
+  })
 
   // --- Rain, snow, leaves ----------------------------------------------------
   const object = new THREE.Group()
@@ -237,34 +271,64 @@ export function createWeather(options: { reversedDepth: boolean }): WeatherHandl
     length?: number
     opacity: number
     tint: THREE.Color
+    /** Metres from the lens over which a point fades in. */
+    near: [number, number]
+    /** How far a flake wanders sideways as it falls, metres. */
+    flutter?: number
   }): ParticleLayer => {
     const seeds = new Float32Array(spec.count * 4)
     for (let i = 0; i < seeds.length; i++) seeds[i] = Math.random()
     const seed: ShaderNode = instancedBufferAttribute(new THREE.InstancedBufferAttribute(seeds, 4))
+    // Three more numbers per point, all different, from the fourth.
+    const pick = seed.w
+    const pickB = fract(pick.mul(17.31))
+    const pickC = fract(pick.mul(71.7))
     const amount = uniform(0)
     const velocity = uniform(new THREE.Vector3(0, -1, 0))
     const drift = uniform(new THREE.Vector3())
     const box = float(spec.box)
 
+    // No two drops fall at the same speed. The speeds are whole eighths, so
+    // that the path still closes when `drift` wraps (see `advance`).
+    const pace = floor(pickB.mul(SPEED_STEPS)).add(SPEED_SLOWEST).div(SPEED_UNIT)
     // Every point keeps its place in a box that repeats through space; the
     // camera always sits in the middle of one copy of it.
+    const wander = spec.flutter ?? 0
     const flutter =
-      spec.shape === 'streak'
+      wander === 0
         ? vec3(0, 0, 0)
         : vec3(
-            sin(time.mul(1.3).add(seed.w.mul(40))),
-            sin(time.mul(0.9).add(seed.w.mul(23))).mul(0.3),
-            cos(time.mul(1.1).add(seed.w.mul(31)))
-          ).mul(spec.shape === 'leaf' ? 0.9 : 0.3)
-    const centre = fract(seed.xyz.add(drift.sub(cameraPosition).div(box)))
+            sin(time.mul(pickC.mul(1.2).add(0.7)).add(pick.mul(40))),
+            sin(time.mul(0.9).add(pick.mul(23))).mul(0.3),
+            cos(time.mul(pickB.mul(1.1).add(0.6)).add(pick.mul(31)))
+          ).mul(pickC.mul(0.7).add(0.3).mul(wander))
+    const centre = fract(seed.xyz.add(drift.mul(pace).sub(cameraPosition).div(box)))
       .sub(0.5)
       .mul(box)
       .add(cameraPosition)
       .add(flutter)
     const distance = length(centre.sub(cameraPosition))
-    const shown = seed.w.lessThan(amount).select(float(1), float(0))
+    const shown = pick.lessThan(amount).select(float(1), float(0))
     // A point narrower than a pixel is drawn a pixel wide and fainter instead.
     const pixel = distance.mul(pixelAngle)
+    // Rain and snow come in sheets: denser here, thinner there, moving on with the wind.
+    const sheet = varying(
+      mix(
+        float(SHEET_THIN),
+        float(1),
+        smoothstep(
+          -0.35,
+          0.3,
+          mx_noise_float(
+            vec3(
+              centre.x.mul(SHEET_SCALE).sub(time.mul(0.11)),
+              centre.z.mul(SHEET_SCALE),
+              time.mul(0.07)
+            )
+          )
+        )
+      )
+    )
 
     const material = new THREE.SpriteNodeMaterial()
     material.name = spec.name
@@ -272,35 +336,48 @@ export function createWeather(options: { reversedDepth: boolean }): WeatherHandl
     let cover: ShaderNode
     if (spec.shape === 'streak') {
       const view = cameraViewMatrix.mul(vec4(velocity, 0)).xyz
+      // Seen end-on (looking straight down) a streak is a dot.
       const across = length(view.xy).div(length(view).max(1e-4))
       const width = max(float(spec.size), pixel)
-      material.scaleNode = vec2(width, max(float(spec.length ?? 1).mul(across), width)).mul(shown)
+      const long = float(spec.length ?? 1).mul(pace).mul(pickC.mul(0.5).add(0.75))
+      material.scaleNode = vec2(width, max(long.mul(across), width)).mul(shown)
       material.rotationNode = atan(view.x.negate(), view.y)
       cover = float(spec.size).div(width)
     } else {
-      const diameter = float(spec.size).mul(seed.w.mul(0.8).add(0.6))
-      const drawn: ShaderNode = max(diameter, pixel.mul(1.5))
-      material.scaleNode = (
-        spec.shape === 'leaf' ? vec2(drawn, drawn.mul(0.55)) : vec2(drawn, drawn)
-      ).mul(shown)
-      if (spec.shape === 'leaf') material.rotationNode = time.mul(4).add(seed.w.mul(50))
+      const diameter = float(spec.size).mul(pick.mul(1.1).add(0.45))
+      // Right in front of the lens a flake is out of focus: large and faint.
+      const blur = spec.shape === 'flake' ? smoothstep(3, 0.6, distance).mul(1.6).add(1) : float(1)
+      const drawn: ShaderNode = max(diameter.mul(blur), pixel.mul(1.4))
+      // A flake is not a ball: it is seen at some angle, and that changes as it turns.
+      const squash =
+        spec.shape === 'leaf'
+          ? float(0.55)
+          : sin(time.mul(pickC.mul(2).add(1)).add(pick.mul(60))).mul(0.2).add(0.8)
+      material.scaleNode = vec2(drawn, drawn.mul(squash)).mul(shown)
+      material.rotationNode = time.mul(spec.shape === 'leaf' ? 4 : pickB.sub(0.5).mul(3)).add(pick.mul(50))
       cover = diameter.div(drawn).pow(2)
     }
     const shape = Fn(() => {
       const p = uv().sub(0.5).mul(2)
       if (spec.shape === 'streak') {
-        return smoothstep(1, 0.2, p.x.abs()).mul(smoothstep(1, 0.5, p.y.abs()))
+        return smoothstep(1, 0.1, p.x.abs()).mul(smoothstep(1, 0.25, p.y.abs()))
       }
-      return smoothstep(1, spec.shape === 'leaf' ? 0.7 : 0.25, length(p))
+      if (spec.shape === 'leaf') return smoothstep(1, 0.7, length(p))
+      // Soft all the way to the middle: a flake has no edge.
+      return pow(saturate(float(1).sub(length(p))), 1.6)
     })()
     // Nothing right in front of the lens, and no popping at the edge of the box.
-    const range = (
-      spec.shape === 'streak' ? smoothstep(4, 11, distance) : smoothstep(0.6, 2.5, distance)
-    ).mul(
+    const range = smoothstep(spec.near[0], spec.near[1], distance).mul(
       smoothstep(spec.box * 0.5, spec.box * 0.36, distance)
     )
     material.colorNode = vec3(spec.tint.r, spec.tint.g, spec.tint.b).mul(particleLight)
-    material.opacityNode = shape.mul(range).mul(cover.max(0.12)).mul(spec.opacity)
+    material.opacityNode = shape
+      .mul(range)
+      .mul(cover.max(MIN_COVER))
+      .mul(spec.shape === 'leaf' ? float(1) : sheet)
+      // No two drops catch the same light.
+      .mul(pickC.mul(0.6).add(0.4))
+      .mul(spec.opacity)
     material.transparent = true
     material.blending = THREE.NormalBlending
     material.depthWrite = false
@@ -320,28 +397,25 @@ export function createWeather(options: { reversedDepth: boolean }): WeatherHandl
     return { sprite, material, box: spec.box, amount, velocity, drift }
   }
 
-  const white = new THREE.Color(1, 1, 1)
-  const rainNear = buildLayer({
-    name: 'Weather.rainNear', count: 14000, box: 44, shape: 'streak',
-    size: 0.008, length: 0.8, opacity: 0.4, tint: new THREE.Color(0.8, 0.86, 0.95)
-  })
-  const rainFar = buildLayer({
-    name: 'Weather.rainFar', count: 16000, box: 200, shape: 'streak',
-    size: 0.012, length: 2.2, opacity: 0.5, tint: new THREE.Color(0.8, 0.86, 0.95)
-  })
-  const snowNear = buildLayer({
-    name: 'Weather.snowNear', count: 7000, box: 40, shape: 'flake',
-    size: 0.05, opacity: 0.9, tint: white
-  })
-  const snowFar = buildLayer({
-    name: 'Weather.snowFar', count: 9000, box: 200, shape: 'flake',
-    size: 0.14, opacity: 0.6, tint: white
-  })
+  // Three depths of each: a few large and close, many small and far. The far
+  // ones are what makes the air itself look full of rain or snow.
+  const drop = new THREE.Color(0.74, 0.8, 0.9)
+  const white = new THREE.Color(0.95, 0.97, 1)
+  const rain = [
+    buildLayer({ name: 'Weather.rainNear', count: 9000, box: 36, shape: 'streak', size: 0.006, length: 0.7, opacity: 0.6, tint: drop, near: [3, 9] }),
+    buildLayer({ name: 'Weather.rainMid', count: 16000, box: 110, shape: 'streak', size: 0.012, length: 1.7, opacity: 0.55, tint: drop, near: [9, 22] }),
+    buildLayer({ name: 'Weather.rainFar', count: 20000, box: 380, shape: 'streak', size: 0.035, length: 4.2, opacity: 0.4, tint: drop, near: [30, 70] })
+  ]
+  const snow = [
+    buildLayer({ name: 'Weather.snowNear', count: 3500, box: 24, shape: 'flake', size: 0.03, opacity: 0.85, tint: white, near: [0.4, 1.4], flutter: 0.22 }),
+    buildLayer({ name: 'Weather.snowMid', count: 12000, box: 80, shape: 'flake', size: 0.055, opacity: 0.8, tint: white, near: [6, 14], flutter: 0.4 }),
+    buildLayer({ name: 'Weather.snowFar', count: 22000, box: 300, shape: 'flake', size: 0.14, opacity: 0.6, tint: white, near: [25, 60], flutter: 0.7 })
+  ]
   const leaves = buildLayer({
     name: 'Weather.leaves', count: 1800, box: 80, shape: 'leaf',
-    size: 0.16, opacity: 0.95, tint: new THREE.Color(0.62, 0.42, 0.13)
+    size: 0.16, opacity: 0.95, tint: new THREE.Color(0.62, 0.42, 0.13), near: [0.6, 2.5], flutter: 0.9
   })
-  const layers = [rainNear, rainFar, snowNear, snowFar, leaves]
+  const layers = [...rain, ...snow, leaves]
 
   const advance = (layer: ParticleLayer, shown: number, velocity: THREE.Vector3, dt: number) => {
     layer.sprite.visible = shown > 0.002
@@ -350,12 +424,14 @@ export function createWeather(options: { reversedDepth: boolean }): WeatherHandl
     ;(layer.velocity.value as THREE.Vector3).copy(velocity)
     const drift = layer.drift.value as THREE.Vector3
     drift.addScaledVector(velocity, dt)
-    // Only the place within the box matters: keep the numbers small.
-    drift.set(drift.x % layer.box, drift.y % layer.box, drift.z % layer.box)
+    // Only the place within the box matters: keep the numbers small. A point
+    // moves at a whole number of eighths of this, so it wraps without a jump
+    // when this wraps at eight boxes.
+    const wrap = layer.box * SPEED_UNIT
+    drift.set(drift.x % wrap, drift.y % wrap, drift.z % wrap)
   }
 
-  // --- Screen passes ---------------------------------------------------------
-  const luma = vec3(0.2126, 0.7152, 0.0722)
+  // --- Mist ------------------------------------------------------------------
   const surfaceAt = (depth: ShaderNode) => {
     const d = depth.r
     const isSurface = options.reversedDepth ? d.greaterThan(1e-7) : d.lessThan(1 - 1e-7)
@@ -363,7 +439,6 @@ export function createWeather(options: { reversedDepth: boolean }): WeatherHandl
     const world = cameraWorld.mul(vec4(viewPosition, 1)).xyz
     return { isSurface, viewPosition, world }
   }
-  const eye = uniform(new THREE.Vector3())
 
   const handle: WeatherHandle = {
     object,
@@ -382,47 +457,7 @@ export function createWeather(options: { reversedDepth: boolean }): WeatherHandl
       return moving || kind !== 'clear'
     },
     applySurface(color, depth, diffuse) {
-      return Fn(() => {
-        const scene = color.toVar()
-        const { isSurface, world: worldNode } = surfaceAt(depth)
-        const world = worldNode.toVar()
-        // The way the surface faces, from how its position changes across the
-        // screen: good enough to tell level ground from a slope.
-        const facet = normalize(cross(dFdx(world), dFdy(world)))
-        const toEye = normalize(eye.sub(world))
-        const normal = facet.mul(dot(facet, toEye).greaterThan(0).select(float(1), float(-1)))
-        const up = normal.y
-        const albedo = diffuse.rgb
-        // Water and the points of light have no surface colour: nothing lies on them.
-        const solid = isSurface
-          .select(float(1), float(0))
-          .mul(smoothstep(0.012, 0.04, albedo.dot(luma)))
-
-        // Snow lies where the ground is level enough, in patches at the edges.
-        const patch = mx_noise_float(vec3(world.x.mul(0.07), world.z.mul(0.07), 0)).mul(0.14)
-        const lying = smoothstep(0.42, 0.72, up.add(patch)).mul(snowCover).mul(solid)
-        // The light that reached the surface, taken from how bright it came
-        // out for the colour it has; snow under that light.
-        const light = scene.rgb.dot(luma).div(max(albedo.dot(luma), 0.04)).clamp(0, 3.5)
-        const snowed = vec3(0.8, 0.84, 0.9).mul(light)
-
-        // Wet ground is darker and deeper in colour, and level wet ground
-        // mirrors the sky when seen at a low angle.
-        const soaked = wet.mul(solid)
-        const grey = scene.rgb.dot(luma)
-        const darkened = mix(vec3(grey), scene.rgb, 1.18).max(0).mul(mix(float(1), float(0.72), soaked))
-        // Only near the camera, where the facing found above can be trusted.
-        const glance = pow(saturate(float(1).sub(dot(normal, toEye))), 5)
-        const sheen = mistColor
-          .mul(glance)
-          .mul(smoothstep(0.93, 0.995, up))
-          .mul(smoothstep(700, 250, length(eye.sub(world))))
-          .mul(soaked)
-          .mul(0.3)
-
-        const result = mix(mix(scene.rgb, darkened, soaked).add(sheen), snowed, lying)
-        return vec4(result, scene.a)
-      })()
+      return ground.apply(color, depth, diffuse)
     },
     applyMist(color, depth) {
       return Fn(() => {
@@ -464,8 +499,10 @@ export function createWeather(options: { reversedDepth: boolean }): WeatherHandl
       pixelAngle.value =
         (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)) / Math.max(heightPx, 1)
 
-      wet.value = amounts.wet
-      snowCover.value = amounts.snowCover
+      weatherState.wet.value = amounts.wet
+      weatherState.snowCover.value = amounts.snowCover
+      weatherState.rain.value = amounts.rain
+      weatherState.wind.value = amounts.wind
       mist.value = amounts.mist
       skyMist.value = amounts.skyMist
       mistFalloff.value = amounts.mistFalloff
@@ -478,15 +515,15 @@ export function createWeather(options: { reversedDepth: boolean }): WeatherHandl
       ;(particleLight.value as THREE.Color)
         .copy(MIST_NIGHT_COLOR)
         .lerp(MIST_DAY_COLOR, lit)
-        .multiplyScalar(3.6)
+        .multiplyScalar(PARTICLE_LIGHT)
 
-      // The wind blows down the valley, toward +x and a little toward +z.
-      windVector.set(0.86, 0, 0.5).multiplyScalar(amounts.wind * 16)
+      const blowing = weatherState.windDirection.value as THREE.Vector3
+      windVector.copy(blowing).multiplyScalar(amounts.wind * GALE_SPEED)
       const fall = new THREE.Vector3()
-      advance(rainNear, amounts.rain, fall.set(windVector.x, -11, windVector.z), step)
-      advance(rainFar, amounts.rain, fall, step)
-      advance(snowNear, amounts.snow, fall.set(windVector.x, -1.5, windVector.z), step)
-      advance(snowFar, amounts.snow, fall, step)
+      fall.set(windVector.x, -RAIN_SPEED, windVector.z)
+      for (const layer of rain) advance(layer, amounts.rain, fall, step)
+      fall.set(windVector.x * 0.6, -SNOW_SPEED, windVector.z * 0.6)
+      for (const layer of snow) advance(layer, amounts.snow, fall, step)
       advance(leaves, amounts.debris, fall.set(windVector.x * 0.8, -0.7, windVector.z * 0.8), step)
     },
     settle() {

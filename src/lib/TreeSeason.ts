@@ -37,6 +37,7 @@ import {
   vec3,
   vec4
 } from 'three/tsl'
+import { weatherState } from './WeatherState'
 
 export { Season, SEASON_LABELS, SEASONS, seasonCycle }
 
@@ -81,6 +82,57 @@ export function setLeafBacklight(directionToSun: THREE.Vector3, radiance: THREE.
   ;(leafBacklightDirection.value as THREE.Vector3).copy(directionToSun).normalize()
   ;(leafBacklightRadiance.value as THREE.Color).copy(radiance)
 }
+
+/**
+ * Snow on the crowns, mixed into the leaf colour by `weatherState.snowCover`.
+ * It lies where a crown can hold it: on the parts that look up, at the outer
+ * end of every sprig, more on some trees and leaves than on others. The rest
+ * of the crown stays the colour it was, so a conifer is white boughs over dark
+ * green and not a white cone.
+ *
+ * Albedo of the snow, linear. A leaf's is a few percent, so this is some
+ * fifteen times brighter: plainly white beside the needles, short of burning
+ * out in the sun. Very slightly blue.
+ */
+const SNOW_ALBEDO = [0.6, 0.63, 0.68] as const
+/**
+ * How much a part of the crown catches, by the way it faces: nothing where
+ * the crown normal's height (0 straight down, 0.5 level, 1 straight up) is at
+ * or under the first value, all of it from the second up. The side of a crown
+ * is about 0.55–0.65.
+ */
+const SNOW_FACING_LOW = 0.15
+const SNOW_FACING_HIGH = 0.85
+/** Share of that the cards deep inside a crown catch, under the boughs above them. */
+const SNOW_INSIDE = 0.55
+/** What the base of a sprig holds, as a share of what its tip holds. */
+const SNOW_SPRIG_BASE = 0.45
+/**
+ * Least a tree or a leaf holds, as a share of the most: the spread from one
+ * tree to the next and, by the leaf map, from one needle to the next.
+ */
+const SNOW_UNEVEN = 0.72
+/** How much of that spread is per leaf (the map's relief); the rest is per tree. */
+const SNOW_LEAF_SHARE = 0.4
+/**
+ * The snow line. Every bit of a crown has a load of 0..1 (facing × sprig ×
+ * spread, above); snow shows where the load is over a line that comes down
+ * from 1 with no snow to this at full cover. Lower = more of the crown white:
+ * at 0.3 the upper side of a crown is white from the middle of each sprig out,
+ * half to two thirds of what is seen from above.
+ */
+const SNOW_FULL_LINE = 0.3
+/** Width of the soft edge of the snow, in the same load units. */
+const SNOW_EDGE = 0.2
+/** The snow is fully opaque from this little cover on; below it fades in. */
+const SNOW_ONSET_COVER = 0.12
+/**
+ * How much of the crown's own shading (dark inside and low down, light at the
+ * tips) and of the leaf map's relief the snow keeps: enough to stay part of
+ * the crown, not so much that it greys.
+ */
+const SNOW_CROWN_SHADE = 0.6
+const SNOW_RELIEF = 0.3
 
 export interface SeasonLeafOptions {
   /** Pine / needle canopy — mild green-only palette, no autumn orange. */
@@ -278,6 +330,15 @@ export function applySeasonLeafColor(
   let crownOcclusion: LooseNode = null
   let crownShade: LooseNode = float(1)
   let skyFacing: LooseNode = float(1)
+  // Snow lies on what looks up. The meshlet crowns carry normals that point
+  // out from the middle of the crown, so this is the top of a crown against
+  // its underside; on plain cards it is the card's own facing.
+  const facingUp = smoothstep(
+    SNOW_FACING_LOW,
+    SNOW_FACING_HIGH,
+    normalLocal.y.mul(0.5).add(0.5).saturate()
+  )
+  let snowExposure: LooseNode
   if (options.crown) {
     const { minY, height, radius } = options.crown
     const h = positionGeometry.y.sub(minY).div(Math.max(height, 1e-3)).saturate()
@@ -298,6 +359,12 @@ export function applySeasonLeafColor(
       mix(vec3(0.95, 0.98, 1.03), vec3(1.02, 1.01, 0.97), h).mul(occlusion).mul(sprig)
     )
     skyFacing = varying(mix(float(0.45), float(1), normalLocal.y.mul(0.5).add(0.5).saturate()))
+    // Less reaches the cards deep inside, under the boughs above them.
+    snowExposure = varying(
+      facingUp.mul(mix(float(SNOW_INSIDE), float(1), smoothstep(0.1, 0.85, outward)))
+    )
+  } else {
+    snowExposure = varying(facingUp)
   }
 
   const leafColor = Fn(() => {
@@ -406,7 +473,27 @@ export function applySeasonLeafColor(
     const amount = seasonalOn
       ? mix(float(0.82), float(1), seasonUniforms.uSeasonAmount)
       : float(0)
-    return vec4(mix(base.rgb, seasonal, amount), base.a)
+    const leaf = mix(base.rgb, seasonal, amount)
+
+    // Snow. Each bit of the crown has a load: how much it would hold, from the
+    // way it faces, how far out along its sprig it is, and an uneven share from
+    // tree to tree and needle to needle. Snow shows where the load is over a
+    // line that comes down as the cover builds, so the first snow whitens the
+    // tips at the top of a crown and the last never reaches its underside.
+    const cover = weatherState.snowCover
+    const relief = rawDetail.sub(0.45).div(1.05)
+    const uneven = mix(float(SNOW_UNEVEN), float(1), mix(perTree2, relief, SNOW_LEAF_SHARE))
+    const load = snowExposure.mul(mix(float(SNOW_SPRIG_BASE), float(1), sprigTip)).mul(uneven)
+    const snowLine = float(1).sub(cover.mul(1 - SNOW_FULL_LINE))
+    // The load never passes 1, so without cover the line is out of reach; the
+    // second factor makes that exactly nothing.
+    const snow = smoothstep(snowLine, snowLine.add(SNOW_EDGE), load).mul(
+      saturate(cover.div(SNOW_ONSET_COVER))
+    )
+    const snowColor = vec3(...SNOW_ALBEDO)
+      .mul(crownShade.mul(SNOW_CROWN_SHADE).add(1 - SNOW_CROWN_SHADE))
+      .mul(detail.mul(SNOW_RELIEF).add(1 - SNOW_RELIEF))
+    return vec4(mix(leaf, snowColor, snow), base.a)
   })()
   material.colorNode = leafColor
 

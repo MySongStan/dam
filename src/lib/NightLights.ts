@@ -2,12 +2,18 @@ import * as THREE from 'three/webgpu'
 import {
   Fn,
   abs,
+  dot,
+  dFdy,
+  dFdx,
+  cross,
   cameraPosition,
   float,
+  normalize,
   getViewPosition,
   instancedBufferAttribute,
   length,
   max,
+  mix,
   mrt,
   pow,
   saturate,
@@ -20,6 +26,7 @@ import {
   vec3,
   vec4
 } from 'three/tsl'
+import { weatherState } from './WeatherState'
 
 /**
  * Artificial light after dark: street lamps along the roads, lamps on the dam
@@ -69,6 +76,11 @@ export interface NightLightsHandle {
   enabled: boolean
   /** Multiplier on all lamp light. */
   intensity: number
+  /**
+   * Light of the moon and the night sky on every surface, as radiance on a
+   * white surface that faces the moon; black by day.
+   */
+  setAmbient: (color: THREE.Color) => void
   /** Call once a frame with the camera the scene is drawn with. */
   update: (camera: THREE.Camera) => void
   dispose: () => void
@@ -84,11 +96,17 @@ const HEIGHT_REACH = 45
  * Lamp light on a surface approaches 1 / LIGHT_KNEE (in scene radiance) and
  * never passes it.
  */
-const LIGHT_KNEE = 14
+const LIGHT_KNEE = 28
 /** Smallest size of a point of light on screen, as a share of its distance. */
 const POINT_MIN_ANGLE = 0.0026
 /** Size of a point of light up close, metres. */
-const POINT_SIZE = 2.6
+const POINT_SIZE = 4.2
+/** How much wider the glow around a lamp is in rain, snow or fog. */
+const POINT_MIST_SPREAD = 2.4
+/** Share of the night's ambient light that depends on which way a surface faces the moon. */
+const MOON_SHAPING = 0.45
+/** How much of a surface's colour is lost by moonlight. */
+const MOON_GREYING = 0.6
 
 function blankField(): THREE.DataTexture {
   const map = new THREE.DataTexture(new Uint16Array(4), 1, 1, THREE.RGBAFormat, THREE.HalfFloatType)
@@ -163,6 +181,8 @@ export function createNightLights(): NightLightsHandle {
   const fieldSize = uniform(new THREE.Vector2(1, 1))
   /** World height the field's heights are measured from. */
   const fieldBase = uniform(0)
+  const ambient = uniform(new THREE.Color(0, 0, 0))
+  const eye = uniform(new THREE.Vector3())
   const on = uniform(0)
   const strength = uniform(1)
   // The screen pass is drawn with a camera of its own, so the scene camera's
@@ -209,12 +229,16 @@ export function createNightLights(): NightLightsHandle {
     material.positionNode = place
     // Far away a lamp is smaller than a pixel and would flicker or vanish;
     // it is kept at a couple of pixels, as a distant light looks.
-    material.scaleNode = max(float(POINT_SIZE), length(cameraPosition.sub(place)).mul(POINT_MIN_ANGLE))
+    // Wet air scatters a lamp's light into a wide glow around it.
+    const misted = weatherState.skyMist
+    const spread = misted.mul(POINT_MIST_SPREAD).add(1)
+    material.scaleNode = max(float(POINT_SIZE), length(cameraPosition.sub(place)).mul(POINT_MIN_ANGLE)).mul(spread)
     const shape = Fn(() => {
       const d = length(uv().sub(0.5)).mul(2)
       const halo = pow(saturate(float(1).sub(d)), 3)
-      const core = smoothstep(0.3, 0.05, d)
-      return halo.mul(0.35).add(core)
+      // The lamp itself stays the size it is while the glow widens.
+      const core = smoothstep(float(0.2).div(spread), float(0.03).div(spread), d)
+      return halo.mul(mix(float(0.3), float(0.55), misted)).add(core)
     })()
     const light = tint.mul(shape).mul(on).mul(strength)
     material.colorNode = light.mul(1.4)
@@ -329,12 +353,26 @@ export function createNightLights(): NightLightsHandle {
           float(HEIGHT_REACH),
           abs(world.y.sub(fieldBase).sub(lamp.a))
         )
-        const lit = diffuse.rgb.mul(lamp.rgb).mul(near).mul(on).mul(strength)
+        const lamps = inside.select(lamp.rgb.mul(near).mul(on).mul(strength), vec3(0))
+        // Moonlight and the glow of the night sky, on every surface: a little
+        // more on the side that faces the moon, so that slopes keep their shape.
+        const facet = normalize(cross(dFdx(world), dFdy(world)))
+        const toEye = eye.sub(world)
+        const normal = facet.mul(dot(facet, toEye).greaterThan(0).select(float(1), float(-1)))
+        const moonward = dot(normal, weatherState.moonDirection).mul(MOON_SHAPING).add(1 - MOON_SHAPING)
+        // By moonlight the eye sees little colour.
+        // Water marks itself with a surface colour below 0: no lamp light on it.
+        const surface = max(diffuse.rgb, vec3(0))
+        const grey = surface.dot(vec3(0.2126, 0.7152, 0.0722))
+        const pale = mix(surface, vec3(grey), MOON_GREYING)
+        const lit = surface.mul(lamps).add(pale.mul(ambient).mul(moonward))
         // Many lamps overlap on a pale surface (a concrete face under
-        // floodlight): the sum is eased toward a ceiling instead of burning out.
+        // floodlight), and pale concrete is many times lighter than a hillside
+        // under the same moon: the sum is eased toward a ceiling instead of
+        // burning out.
         const sum = lit.r.add(lit.g).add(lit.b).div(3)
         const eased = lit.div(sum.mul(LIGHT_KNEE).add(1))
-        return vec4(scene.rgb.add(inside.select(eased, vec3(0))), scene.a)
+        return vec4(scene.rgb.add(eased), scene.a)
       })()
     },
     setLamps(lamps) {
@@ -364,6 +402,10 @@ export function createNightLights(): NightLightsHandle {
     update(camera) {
       ;(cameraWorld.value as THREE.Matrix4).copy(camera.matrixWorld)
       ;(projectionInverse.value as THREE.Matrix4).copy(camera.projectionMatrixInverse)
+      ;(eye.value as THREE.Vector3).setFromMatrixPosition(camera.matrixWorld)
+    },
+    setAmbient(color) {
+      ;(ambient.value as THREE.Color).copy(color)
     },
     dispose() {
       field.dispose()

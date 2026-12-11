@@ -35,6 +35,7 @@ import {
 import { createNightSky } from '../lib/NightSky'
 import { collectPavements } from '../lib/RoadHighlight'
 import { WEATHER_KINDS, createWeather, type WeatherHandle, type WeatherKind } from '../lib/Weather'
+import { weatherState } from '../lib/WeatherState'
 import { SunGlareNode } from '../lib/SunGlareNode'
 import { createBacklightVeil, type BacklightVeilHandle } from '../lib/BacklightVeil'
 import { createCloudMirror, type CloudMirrorHandle } from '../lib/CloudMirror'
@@ -282,6 +283,7 @@ let weather: WeatherHandle | null = null
 let weatherBase: {
   coverage?: number
   cloudBrightness?: number
+  cloudDensity?: number
   cloudWind?: THREE.Vector3
   environment?: number
   ripple?: number
@@ -294,8 +296,15 @@ const TREE_GALE_SWAY = 0.32
 /** Moonlight: a dim sky fill and a dim direction, so the land keeps its shape at night. */
 let nightFill: THREE.HemisphereLight | null = null
 let moonLight: THREE.DirectionalLight | null = null
-const NIGHT_FILL_INTENSITY = 0.3
-const MOON_LIGHT_INTENSITY = 0.16
+const NIGHT_FILL_INTENSITY = 0.1
+/** Moonlight and sky glow on a white surface that faces the moon, before it is eased. */
+const NIGHT_AMBIENT = new THREE.Color(0.17, 0.25, 0.44)
+const nightAmbient = new THREE.Color()
+/** Light the clouds are given at night, so they are shapes and not holes in the sky. */
+const CLOUD_NIGHT_LIGHT = new THREE.Color(0.011, 0.015, 0.024)
+/** Radiance of the moon's light as the water mirrors it. */
+const MOON_GLITTER = new THREE.Color(0.05, 0.065, 0.1)
+const MOON_LIGHT_INTENSITY = 0.05
 const nightLighting = { enabled: true, intensity: 1 }
 /** Hour the night view shows, and the hour to go back to when it is left. */
 const NIGHT_VIEW_HOUR = 21
@@ -1879,6 +1888,9 @@ function restoreWeatherBase() {
     if (weatherBase.cloudBrightness !== undefined) {
       volumeCloud.params.brightness.value = weatherBase.cloudBrightness
     }
+    if (weatherBase.cloudDensity !== undefined) {
+      volumeCloud.params.density.value = weatherBase.cloudDensity
+    }
     if (weatherBase.cloudWind) volumeCloud.wind.copy(weatherBase.cloudWind)
   }
   if (scene && weatherBase.environment !== undefined) {
@@ -1917,6 +1929,8 @@ function applyWeatherToScene() {
       amounts.overcast
     )
     volumeCloud.params.brightness.value = weatherBase.cloudBrightness * amounts.cloudLight
+    weatherBase.cloudDensity ??= Number(volumeCloud.params.density.value)
+    volumeCloud.params.density.value = weatherBase.cloudDensity * amounts.cloudDensity
     volumeCloud.wind.copy(weatherBase.cloudWind).multiplyScalar(1 + amounts.wind * 9)
   }
   if (scene) {
@@ -1955,7 +1969,23 @@ function applySunIntensity() {
   const night = 1 - THREE.MathUtils.smoothstep(sinElevation, -0.14, -0.01)
   if (nightSky) nightSky.amount.value = night
   if (nightFill) nightFill.intensity = night * NIGHT_FILL_INTENSITY
-  if (moonLight) moonLight.intensity = night * MOON_LIGHT_INTENSITY
+  if (moonLight) {
+    // No moonlight to speak of gets through rain cloud.
+    const clear = 1 - 0.75 * Number(weatherState.skyMist.value)
+    moonLight.intensity = night * MOON_LIGHT_INTENSITY * clear
+    moonLight.position.copy(weatherState.moonDirection.value as THREE.Vector3).multiplyScalar(9000)
+  }
+  weatherState.night.value = night
+  nightLights?.setAmbient(
+    nightAmbient
+      .copy(NIGHT_AMBIENT)
+      .multiplyScalar(night * (1 - 0.55 * Number(weatherState.skyMist.value)))
+  )
+  // Clouds have only the sun for light: at night they get a little of the moon's.
+  if (volumeCloud) {
+    ;(volumeCloud.params.nightLight.value as THREE.Color).copy(CLOUD_NIGHT_LIGHT).multiplyScalar(night)
+  }
+  ;(weatherState.moonLight.value as THREE.Color).copy(MOON_GLITTER).multiplyScalar(night)
   const lampsOn = 1 - THREE.MathUtils.smoothstep(sinElevation, -0.03, 0.06)
   nightLights?.setOn(lampsOn)
   // The road highlight comes on with the lamps and is off by day.

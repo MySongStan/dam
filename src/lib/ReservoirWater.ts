@@ -14,6 +14,7 @@ import {
   cameraProjectionMatrix,
   cameraViewMatrix,
   cameraWorldMatrix,
+  cos,
   diffuseColor,
   exp,
   float,
@@ -26,6 +27,8 @@ import {
   mix,
   modelWorldMatrix,
   mrt,
+  mx_cell_noise_float,
+  mx_cell_noise_vec3,
   mx_noise_float,
   normalView,
   output,
@@ -36,9 +39,11 @@ import {
   positionViewDirection,
   positionWorld,
   pow,
+  property,
   reflect,
   saturate,
   screenUV,
+  sin,
   smoothstep,
   texture,
   transformDirection,
@@ -52,6 +57,7 @@ import {
 } from 'three/tsl'
 import { MeshBVH, acceleratedRaycast } from 'three-mesh-bvh'
 import { floodDepth, floodLevel, floodReach, setFloodLevel } from './ReservoirFlood'
+import { weatherState } from './WeatherState'
 
 /**
  * Water for the river and reservoir.
@@ -67,6 +73,12 @@ import { floodDepth, floodLevel, floodReach, setFloodLevel } from './ReservoirFl
  * glints on it and terrain shadows fall across it. It reads the scene depth
  * to turn clear where the water is shallow, and traces its reflection through
  * the picture already on screen to mirror the banks and hills around it.
+ *
+ * It also takes the weather from `weatherState`: a closed-in sky greys the
+ * water and what it mirrors, rain pits it with rings, wind steepens the ripples
+ * and breaks whitecaps, snow freezes a rim along the banks, and the moon lays
+ * a path of glitter on it at night. Each of these is nothing at all while its
+ * weather value is 0.
  */
 
 export interface ReservoirWaterOptions {
@@ -99,6 +111,13 @@ export interface ReservoirWaterParams {
   /** Distance in meters over which the water hides what is under it. */
   clarity: ReturnType<typeof uniform>
 }
+
+/** Radiance of the night sky as the water mirrors it (the sky a little above the horizon). */
+const NIGHT_SKY_MIRRORED = [0.011, 0.02, 0.046] as const
+/** Written as the water's surface colour; any negative value marks water. */
+export const WATER_SURFACE_MARK = -1
+/** Light that comes back out of the water at night, from any angle. */
+const NIGHT_WATER_BODY = [0.003, 0.0055, 0.0115] as const
 
 /**
  * Depth classes of the raised pool, shallowest first: each runs from the limit
@@ -296,6 +315,139 @@ const FOAM_DEPTH = 0.45
 const FOAM_OPACITY = 0.55
 /** Size of the foam's broken patches along the shore, in metres. */
 const FOAM_PATCH = 3.5
+/** Foam is a matt, nearly white surface: this is what it reflects of the light on it. */
+const FOAM_COLOR = [0.82, 0.86, 0.85] as const
+
+/**
+ * Under a sky the weather has closed in (`skyMist` 1) the light scattered out
+ * of the water loses this share of its colour toward grey, and is this much as
+ * bright: steel grey-green in place of turquoise.
+ */
+const OVERCAST_GREY = 0.65
+const OVERCAST_SHADE = 0.75
+
+/**
+ * Raindrops raise rings on the water. Each grid is a layer of square cells of
+ * `cell` metres on the world's x/z; every cell holds one drop at a time, at a
+ * random place in it, whose ring spreads and dies over `life` seconds. Two
+ * grids of unrelated sizes hide each other's rows.
+ */
+const RAIN_RING_GRIDS = [
+  { cell: 2.0, life: 0.9 },
+  { cell: 3.4, life: 1.4 }
+] as const
+/** A drop lands within this share of the cell's width around the cell's middle. */
+const RAIN_RING_SCATTER = 0.3
+/**
+ * Radius a ring grows to and half-width of its wave, in cells. A ring must stay
+ * inside its own cell: SCATTER / 2 + RADIUS + 2 × WIDTH may not pass 0.5.
+ */
+const RAIN_RING_RADIUS = 0.29
+const RAIN_RING_WIDTH = 0.03
+/** Steepest slope of a fresh ring (the ripples' own slope is around 0.3). */
+const RAIN_RING_SLOPE = 0.45
+/** A ring's crest is brighter than the water around it by up to this share. */
+const RAIN_RING_GLINT = 0.5
+/**
+ * Rings are drawn at full strength up to the first distance from the camera
+ * and are gone by the second, in metres: further off they are smaller than a
+ * pixel and would only flicker.
+ */
+const RAIN_RING_NEAR = 50
+const RAIN_RING_FAR = 170
+/** What heavy rain adds to the roughness: far off, pitted water is a duller mirror. */
+const RAIN_ROUGHNESS = 0.14
+/**
+ * Share of the banks' and hills' mirror image that heavy rain breaks up. What
+ * is lost of it shows the sky instead, as on any ruffled water.
+ */
+const RAIN_MIRROR_LOSS = 0.5
+
+/** A gale makes the ripples this much steeper, on top of `rippleStrength`. */
+const WIND_RIPPLE = 0.7
+/** What a gale adds to the roughness: steeper ripples smaller than a pixel. */
+const WIND_ROUGHNESS = 0.08
+/** Share of the banks' and hills' mirror image that a gale breaks up, as rain does. */
+const WIND_MIRROR_LOSS = 0.3
+/** Wind (0..1) at which the first whitecaps break. */
+const WHITECAP_WIND = 0.45
+/** Whitecaps fade in over this share of the way from WHITECAP_WIND to a gale, instead of popping. */
+const WHITECAP_FADE_IN = 0.2
+/**
+ * Whitecaps are the tops of a noise field stretched across the wind: about
+ * WIDTH metres per noise cell down the wind and LENGTH metres across it, so a
+ * streak is roughly a third of each. The field travels down the wind at DRIFT
+ * metres a second.
+ */
+const WHITECAP_WIDTH = 1.1
+const WHITECAP_LENGTH = 6
+const WHITECAP_DRIFT = 3
+/**
+ * A finer field of this size in metres (twice that across the wind) and this
+ * weight tears the streaks' edges. It travels at LAG times the drift, so a
+ * streak changes shape as it goes instead of sliding by like a print.
+ */
+const WHITECAP_BREAKUP_SIZE = 0.45
+const WHITECAP_BREAKUP = 0.5
+const WHITECAP_BREAKUP_LAG = 0.55
+/**
+ * Foam is where the field (-1..1) is above a level that sinks from ONSET, as
+ * the first caps break, to GALE at wind 1, and is solid SOFT above that level.
+ * With the breakup above, GALE 0.45 covers 7.4 % of the water (0.4 → 9.8 %,
+ * 0.5 → 5.5 %, 0.6 → 2.6 %).
+ */
+const WHITECAP_LEVEL_ONSET = 0.85
+const WHITECAP_LEVEL_GALE = 0.52
+const WHITECAP_SOFT = 0.16
+/** How much a whitecap hides of the water under it. */
+const WHITECAP_OPACITY = 0.7
+/**
+ * Waves do not break in the shallows, where the shore foam is: whitecaps start
+ * where the water is this deep, in metres, and are whole at twice that.
+ */
+const WHITECAP_MIN_DEPTH = 1
+/**
+ * Distances from the camera, in metres, over which first the torn edges and
+ * then the whitecaps themselves fade out, as each gets smaller than a pixel.
+ */
+const WHITECAP_BREAKUP_NEAR = 200
+const WHITECAP_BREAKUP_FAR = 700
+const WHITECAP_NEAR = 1500
+const WHITECAP_FAR = 3500
+
+/**
+ * With snow lying, ice and slush rim the banks: at full snow cover out to
+ * where the water is ICE_DEPTH metres deep. The rim is not even: over patches
+ * ICE_PATCH metres across it shrinks to as little as ICE_THIN of that depth.
+ */
+const ICE_DEPTH = 1.5
+const ICE_PATCH = 7
+const ICE_THIN = 0.35
+/** The rim thins out to open water over the last part of its depth, from this share of it. */
+const ICE_EDGE = 0.65
+/** Snow cover (0..1) by which the rim, still narrow, is as solid as it gets. */
+const ICE_SNOW_START = 0.08
+/** Ice with snow and slush on it: white-grey, matt, and all but opaque. */
+const ICE_COLOR = [0.72, 0.78, 0.82] as const
+const ICE_OPACITY = 0.94
+const ICE_ROUGHNESS = 0.7
+
+/**
+ * The moon on the water is two lobes around the mirror direction, each
+ * `moonLight` times its GAIN at the centre. The PATH lobe is the wide streak
+ * that unresolved ripples smear the moon into: at sharpness 90 it is half as
+ * bright 14° from the mirror direction: with the moon 28° up and the camera
+ * 300 m above the water, a path some 300 m wide and 900 m long. The SPARKLE
+ * lobe is tight (5° at 700): single ripples near the camera flash through it,
+ * and far off it is the bright core of the path. Neither goes through three's
+ * lights, so the scene's moon light adds its own small highlight on top.
+ */
+const MOON_PATH_SHARPNESS = 90
+const MOON_PATH_GAIN = 1
+const MOON_SPARKLE_SHARPNESS = 700
+const MOON_SPARKLE_GAIN = 3
+/** Height of the moon (sine of its elevation) by which its path is at full strength; none at the horizon. */
+const MOON_RISE = 0.06
 /**
  * The strip is wider than the terrain. Where the depth behind the surface is
  * farther than this, there is no river bed, so the water is not drawn.
@@ -691,13 +843,103 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     return band.mul(broken).mul(near).mul(FOAM_OPACITY)
   }
 
+  /** A colour of the water body as it is under a sky the weather has closed in. */
+  const overcast = (clear: ShaderNode): ShaderNode => {
+    const grey = clear.dot(vec3(0.2126, 0.7152, 0.0722))
+    const dull = mix(clear, vec3(grey), OVERCAST_GREY).mul(OVERCAST_SHADE)
+    return mix(clear, dull, weatherState.skyMist)
+  }
+
+  /**
+   * Rings spreading from raindrops, near the camera: in xy what they add to the
+   * tilt of the surface along world x and z, in z how high above the water
+   * their crests stand, 0 to 1.
+   */
+  const rainRings = (): ShaderNode => {
+    let rings: ShaderNode = vec3(0)
+    RAIN_RING_GRIDS.forEach((grid, index) => {
+      // Shifted, so the lines of two grids never run together.
+      const place = positionWorld.xz.div(grid.cell).add(index * 0.37)
+      const cell = floor(place)
+      // Every cell has its own clock, and each turn of it is a new drop.
+      const clock = weatherState.time.div(grid.life).add(mx_cell_noise_float(cell))
+      const age = fract(clock)
+      // Where this drop lands (xy), and how heavy the rain must be for it to fall at all (z).
+      const drop: ShaderNode = mx_cell_noise_vec3(vec3(cell, floor(clock))).toVar()
+      const centre = drop.xy.sub(0.5).mul(RAIN_RING_SCATTER).add(0.5)
+      const offset = fract(place).sub(centre)
+      const distance = length(offset)
+      // Position across the wave of the ring, 0 on its crest, in wave half-widths.
+      const across = distance.sub(age.mul(RAIN_RING_RADIUS)).div(RAIN_RING_WIDTH)
+      const envelope = exp(across.mul(across).negate())
+      const falls = smoothstep(drop.z, drop.z.add(0.15), weatherState.rain.mul(1.15))
+      // The splash rises at once; the ring flattens as it spreads.
+      const fresh = smoothstep(0, 0.1, age).mul(age.oneMinus()).mul(age.oneMinus())
+      const strength = envelope.mul(falls).mul(fresh)
+      // A crest with a trough on either side: its height is cos, the surface
+      // leans away from it by sin.
+      const lean = offset.div(max(distance, 1e-4)).mul(sin(across.mul(2))).mul(RAIN_RING_SLOPE)
+      const crest = max(cos(across.mul(2)), 0)
+      rings = rings.add(vec3(lean, crest).mul(strength))
+    })
+    const near = smoothstep(RAIN_RING_NEAR, RAIN_RING_FAR, length(positionView)).oneMinus()
+    return rings.mul(near)
+  }
+
+  /**
+   * Whitecaps on open water in a strong wind: streaks of foam lying across the
+   * wind and carried along with it.
+   */
+  const whitecaps = (): ShaderNode => {
+    const wind = weatherState.windDirection.xz
+    const downwind = positionWorld.xz.dot(wind).sub(weatherState.time.mul(WHITECAP_DRIFT))
+    const lagging = positionWorld.xz
+      .dot(wind)
+      .sub(weatherState.time.mul(WHITECAP_DRIFT * WHITECAP_BREAKUP_LAG))
+    const crosswind = positionWorld.z.mul(wind.x).sub(positionWorld.x.mul(wind.y))
+    const distance = length(positionView)
+    const streaks = mx_noise_float(vec2(downwind.div(WHITECAP_WIDTH), crosswind.div(WHITECAP_LENGTH)))
+    const tears = mx_noise_float(
+      vec2(lagging.div(WHITECAP_BREAKUP_SIZE), crosswind.div(WHITECAP_BREAKUP_SIZE * 2))
+    )
+    const torn = smoothstep(WHITECAP_BREAKUP_NEAR, WHITECAP_BREAKUP_FAR, distance).oneMinus()
+    const field = streaks.add(tears.mul(torn).mul(WHITECAP_BREAKUP))
+    // 0 until the first caps break, 1 in a gale.
+    const blowing = smoothstep(WHITECAP_WIND, 1, weatherState.wind)
+    const level = mix(WHITECAP_LEVEL_ONSET, WHITECAP_LEVEL_GALE, blowing)
+    const foam = smoothstep(level, level.add(WHITECAP_SOFT), field)
+    const open = smoothstep(WHITECAP_MIN_DEPTH, WHITECAP_MIN_DEPTH * 2, verticalDepth())
+    const near = smoothstep(WHITECAP_NEAR, WHITECAP_FAR, distance).oneMinus()
+    return foam
+      .mul(smoothstep(0, WHITECAP_FADE_IN, blowing))
+      .mul(open)
+      .mul(near)
+      .mul(WHITECAP_OPACITY)
+  }
+
+  /**
+   * Ice and slush along the banks once snow lies: 0 on open water. It does not
+   * travel with the current, so its broken edge is fixed to the ground.
+   */
+  const shoreIce = (): ShaderNode => {
+    const patch = mx_noise_float(positionWorld.xz.div(ICE_PATCH))
+    const reach = mix(ICE_THIN, 1, smoothstep(-0.5, 0.5, patch))
+    // Kept above nothing, so the edge below has a width even with no snow.
+    const limit = max(weatherState.snowCover.mul(ICE_DEPTH).mul(reach), 0.01)
+    const frozen = smoothstep(limit.mul(ICE_EDGE), limit, verticalDepth()).oneMinus()
+    return frozen.mul(smoothstep(0, ICE_SNOW_START, weatherState.snowCover)).mul(ICE_OPACITY)
+  }
+
   // Light scattered inside the water body: turquoise where it is a few metres
-  // deep, the water colour where it is deep. Foam is lit like any surface.
+  // deep, the water colour where it is deep; greyer under a closed-in sky.
+  // Foam and ice are lit like any surface.
   material.colorNode = Fn(() => {
     const deepness = smoothstep(SCATTER_DEPTH_NEAR, SCATTER_DEPTH_FAR, verticalDepth())
     const shallow = mix(vec3(...SHALLOW_SCATTER), bodyColor, 0.45)
-    const scatter = mix(shallow, bodyColor, deepness)
-    return mix(scatter, vec3(0.82, 0.86, 0.85), shoreFoam())
+    const scatter = overcast(mix(shallow, bodyColor, deepness))
+    const foam = vec3(...FOAM_COLOR)
+    const foamed = mix(mix(scatter, foam, shoreFoam()), foam, whitecaps())
+    return mix(foamed, vec3(...ICE_COLOR), shoreIce())
   })()
 
   // What lies under the water, bent by the ripples and tinted by the water it
@@ -722,26 +964,45 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   })()
   material.backdropAlphaNode = Fn(() => {
     const seen = exp(waterPath().div(clarity).negate())
-    return seen.mul(float(1).sub(shoreFoam()))
+    // Foam and ice hide what is under them.
+    return seen
+      .mul(float(1).sub(shoreFoam()))
+      .mul(whitecaps().oneMinus())
+      .mul(shoreIce().oneMinus())
   })()
 
   // Water lies level whatever the strip under it does, so the ripples tilt
-  // straight up rather than the normal of the mesh.
+  // straight up rather than the normal of the mesh. Wind steepens them, rain
+  // adds its rings, and ice lies flat.
   material.normalNode = Fn(() => {
     const slope = rippleSlope()
       .mul(rippleStrength)
       .mul(mix(float(1), mix(0.75, 1.45, fastness()), colorByWidth))
+      .mul(weatherState.wind.mul(WIND_RIPPLE).add(1))
     const along: ShaderNode = normalize(flowWorld)
     const across = vec3(along.z.negate(), 0, along.x)
-    const normalWorld = normalize(vec3(0, 1, 0).add(across.mul(slope.x)).add(along.mul(slope.y)))
+    const rings = rainRings()
+    const tilt = across
+      .mul(slope.x)
+      .add(along.mul(slope.y))
+      .add(vec3(rings.x, 0, rings.y))
+    const normalWorld = normalize(vec3(0, 1, 0).add(tilt.mul(shoreIce().oneMinus())))
     return transformDirection(cameraViewMatrix, normalWorld)
   })()
 
-  material.roughnessNode = mix(
-    ROUGHNESS,
-    FAR_ROUGHNESS,
-    smoothstep(FAR_ROUGHNESS_START, FAR_ROUGHNESS_END, length(positionView))
-  )
+  // Rain pits the surface and wind steepens ripples too small to see: both
+  // show far off as a duller mirror. Ice is matt.
+  material.roughnessNode = Fn(() => {
+    const calm = mix(
+      ROUGHNESS,
+      FAR_ROUGHNESS,
+      smoothstep(FAR_ROUGHNESS_START, FAR_ROUGHNESS_END, length(positionView))
+    )
+    const ruffled = calm
+      .add(weatherState.rain.mul(RAIN_ROUGHNESS))
+      .add(weatherState.wind.mul(WIND_ROUGHNESS))
+    return mix(ruffled, ICE_ROUGHNESS, shoreIce())
+  })()
 
   // The see-through part is drawn by the backdrop above, tinted by the water,
   // so the surface itself is solid except where it meets the shore or hangs
@@ -760,9 +1021,38 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     return smoothstep(0, SHORE_FADE_DEPTH, verticalDepth()).mul(mix(strip, reach, onPool))
   })()
 
-  // Depth classes of the raised pool, laid over the finished water so that
-  // neither the reflection nor the bed showing through the shallows hides them.
+  // 1 where the water mirrors the scene, 0 where it mirrors the sky. The
+  // reflection below sets it; the moon's path reads it.
+  const mirroredScene: ShaderNode = property('float', 'waterMirroredScene')
+
+  // The moon's path and the glint of rain rings are added to the lit water.
+  // Then the depth classes of the raised pool are laid over the finished water,
+  // so that neither the reflection nor the bed showing through the shallows
+  // hides them.
   material.outputNode = Fn(() => {
+    // The moon is mirrored where the rippled surface faces half-way between it
+    // and the eye. Cloud hides it, and so does a hill mirrored in its place.
+    const moonView = transformDirection(cameraViewMatrix, weatherState.moonDirection)
+    const facing = saturate(normalView.dot(normalize(moonView.add(positionViewDirection))))
+    const glitter = pow(facing, MOON_PATH_SHARPNESS)
+      .mul(MOON_PATH_GAIN)
+      .add(pow(facing, MOON_SPARKLE_SHARPNESS).mul(MOON_SPARKLE_GAIN))
+    const moon = weatherState.moonLight
+      .mul(glitter)
+      .mul(weatherState.night)
+      .mul(smoothstep(0, MOON_RISE, weatherState.moonDirection.y))
+      .mul(weatherState.skyMist.oneMinus())
+      .mul(mirroredScene.oneMinus())
+    // The crest of a rain ring catches more of the sky than the water round it.
+    // At night the water is not a black hole in the ground: what little light
+    // there is comes back out of it, as it does off the land.
+    const nightBody = vec3(...NIGHT_WATER_BODY).mul(weatherState.night)
+    const water = output.rgb
+      .mul(rainRings().z.mul(RAIN_RING_GLINT).add(1))
+      .add(moon)
+      .add(nightBody)
+      .toVar()
+
     const depth = floodDepth(positionWorld).toVar()
     const edge = max(fwidth(depth), 0.05)
     // The scene's tone curve deepens and saturates a colour, so a swatch is
@@ -793,19 +1083,21 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     // The colour of the class, at a brightness part-way to the water's own.
     const luma = vec3(0.2126, 0.7152, 0.0722)
     const classLuma = banded.dot(luma).max(1e-4)
-    const waterLuma = output.rgb.dot(luma)
+    const waterLuma = water.dot(luma)
     const shaded = banded.mul(
       mix(float(1), waterLuma.div(classLuma), DEPTH_WATER_SHADE).clamp(0.72, 1.7)
     )
     const lined = mix(shaded, shaded.mul(1.9).add(0.01), line.mul(DEPTH_LINE_STRENGTH))
     const cover = depthTint.mul(onPool).mul(floodReach(positionWorld)).mul(DEPTH_COLOR_COVER)
-    return vec4(mix(output.rgb, lined, cover), output.a)
+    return vec4(mix(water, lined, cover), output.a)
   })()
 
   // Lamp light after dark is added to the scene pass's surface colours. Water
-  // is not a matt surface that would show it: it covers what is under it with
-  // black there, so the lamps light the banks and not the lake.
-  material.mrtNode = mrt({ diffuseColor: vec4(0, 0, 0, diffuseColor.a) })
+  // is not a matt surface that would show it: it covers what is under it
+  // there, so the lamps light the banks and not the lake.
+  // Less than no colour: black ground has a surface colour of exactly 0, and
+  // the passes that lay light, rain and snow on the ground must tell it from water.
+  material.mrtNode = mrt({ diffuseColor: vec4(vec3(WATER_SURFACE_MARK), diffuseColor.a) })
 
   // Follows the mirrored line of sight across the screen until it goes behind
   // something that is drawn there, and reflects that instead of the sky.
@@ -858,16 +1150,25 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
 
       // Where the ray reaches the sky, whatever stands in front of the sky
       // there is reflected along with it.
-      let above: ShaderNode = sky
+      // The environment the scene is lit by is black at night; the night sky
+      // itself is not, and the water mirrors it.
+      let above: ShaderNode = sky.add(vec3(...NIGHT_SKY_MIRRORED).mul(weatherState.night))
       if (options.skyCover) {
         const cover: ShaderNode = options.skyCover(transformDirection(cameraWorldMatrix, direction))
-        above = sky.mul(cover.a.oneMinus()).add(cover.rgb.mul(materialEnvIntensity))
+        above = above.mul(cover.a.oneMinus()).add(cover.rgb.mul(materialEnvIntensity))
       }
+      // Rain, snow and fog hide that sky behind their own grey, in the water as overhead.
+      above = mix(above, weatherState.skyColor, weatherState.skyMist)
 
       const { uv } = along(reach)
       const edge = min(min(uv.x, uv.x.oneMinus()), min(uv.y, uv.y.oneMinus()))
       const weight = found.mul(smoothstep(0, TRACE_EDGE_FADE, edge))
-      return mix(above, viewportSharedTexture(uv).level(float(0)).rgb, weight)
+      mirroredScene.assign(weight)
+      // Water that rain or wind has ruffled holds less of a mirror image.
+      const ruffled = saturate(
+        weatherState.rain.mul(RAIN_MIRROR_LOSS).add(weatherState.wind.mul(WIND_MIRROR_LOSS))
+      )
+      return mix(above, viewportSharedTexture(uv).level(float(0)).rgb, weight.mul(ruffled.oneMinus()))
     })()
 
   // Small filled arrows tiled over the surface, pointing and scrolling downstream.
