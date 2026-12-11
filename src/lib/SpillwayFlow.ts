@@ -260,6 +260,11 @@ const BOIL_HEIGHT = 0.6
 const BILLOW_SIZE = 4
 const BILLOW_SPEED = 2.2
 const BILLOW_LOBES = 2.5
+/**
+ * Metres from the landing point inside which the billows stop narrowing toward
+ * it. Laid out by direction alone they would all meet there in a star of rays.
+ */
+const BILLOW_CORE = 4
 /** Metres between the rings spreading from the patch, and the seconds between two leaving it. */
 const RING_SPACING = 7
 const RING_PERIOD = 1.7
@@ -894,10 +899,13 @@ function createPlunge(context: FlowContext): THREE.Mesh {
     const detail = nearDetail().toVar()
     const reach = inPatch().toVar()
     const metres = length(fromLanding).toVar()
-    const outward = fromLanding.div(max(metres, 0.01))
+    // The direction from the landing point; shorter than a unit vector within
+    // `BILLOW_CORE` of it and nothing at the point itself, where there is none.
+    const outward = fromLanding.div(sqrt(metres.mul(metres).add(BILLOW_CORE * BILLOW_CORE)))
     const boil = boiling().toVar()
     // Billows travelling outward from the landing: laid out by distance and by
     // direction (as a point on a circle, so there is no seam round the back).
+    // Near the landing point that turns into a pattern laid out in plain metres.
     const surge = mx_noise_float(
       vec3(metres.sub(state.time.mul(BILLOW_SPEED)).div(BILLOW_SIZE), outward.mul(BILLOW_LOBES))
     ).toVar()
