@@ -11,7 +11,8 @@ import {
   pow,
   uniform,
   varying,
-  vec4
+  vec4,
+  mrt
 } from 'three/tsl'
 import { getSplitScalarIlluminance, type AtmosphereContext } from '@takram/three-atmosphere/webgpu'
 
@@ -99,6 +100,9 @@ export function createBacklightVeil(options: BacklightVeilOptions): BacklightVei
   material.depthWrite = false
   material.fog = false
   material.transparent = true
+  // The veil is light in the air, not a surface: it leaves the scene pass's
+  // surface-colour target as it is.
+  material.mrtNode = mrt({ diffuseColor: vec4(0, 0, 0, 0) })
   // Screen blend: brightens dark areas the most and cannot push past white.
   material.blending = THREE.CustomBlending
   material.blendSrc = THREE.OneMinusDstColorFactor

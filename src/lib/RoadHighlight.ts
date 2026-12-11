@@ -48,6 +48,18 @@ function isLaneMarking(object: THREE.Object3D): boolean {
   return mats.some((m) => MARKING_NAME.test(m?.name ?? ''))
 }
 
+/** The road decks under `root`: everything but curbs, lane markings and the highlight itself. */
+export function collectPavements(root: THREE.Object3D): THREE.Mesh[] {
+  const pavements: THREE.Mesh[] = []
+  root.traverse((object) => {
+    const mesh = object as THREE.Mesh
+    if (!mesh.isMesh || mesh.name === 'RoadHighlight') return
+    if (isCurb(mesh, root) || isLaneMarking(mesh) || !mesh.geometry) return
+    pavements.push(mesh)
+  })
+  return pavements
+}
+
 export function attachRoadHighlight(root: THREE.Object3D): RoadHighlightHandle {
   const elapsed = uniform(0)
   const enabled = uniform(1)
@@ -86,15 +98,10 @@ export function attachRoadHighlight(root: THREE.Object3D): RoadHighlightHandle {
   material.polygonOffsetUnits = -8
   material.colorNode = beautyRgb
   material.opacityNode = opacity
-  material.mrtNode = mrt({ roadGlow: vec4(glowRgb, float(1)) })
+  // No surface colour of its own: the lamp light after dark belongs to the deck under it.
+  material.mrtNode = mrt({ roadGlow: vec4(glowRgb, float(1)), diffuseColor: vec4(0, 0, 0, 0) })
 
-  const pavements: THREE.Mesh[] = []
-  root.traverse((object) => {
-    const mesh = object as THREE.Mesh
-    if (!mesh.isMesh || mesh.name === 'RoadHighlight') return
-    if (isCurb(mesh, root) || isLaneMarking(mesh) || !mesh.geometry) return
-    pavements.push(mesh)
-  })
+  const pavements = collectPavements(root)
 
   const overlays: THREE.Mesh[] = []
   for (const mesh of pavements) {

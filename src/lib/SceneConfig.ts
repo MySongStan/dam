@@ -21,6 +21,12 @@ export interface SceneConfig {
     /** Metres the camera is kept above the ground. */
     collisionClearance?: number
   }
+  night?: {
+    /** Street lamps, dam lamps and floodlight after dark. */
+    lights?: boolean
+    /** Multiplier on all lamp light. */
+    lightIntensity?: number
+  }
   atmosphere?: {
     timeOfDay?: number
     dayOfYear?: number

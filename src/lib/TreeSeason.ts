@@ -20,6 +20,8 @@ import {
   color,
   dot,
   float,
+  fract,
+  step,
   materialColor,
   mix,
   mx_noise_float,
@@ -137,9 +139,56 @@ export function syncTreeSeasonFromDayOfYear(dayOfYear: number, duration = 1.5) {
   setTreeSeason(dayOfYearToSeason(dayOfYear), duration)
 }
 
+/**
+ * How much of each season it is: x spring, y summer, z autumn, w winter. They
+ * sum to 1 and cross-fade when the season changes. Shared by everything that
+ * follows the seasons (leaves, the ground's vegetation).
+ */
+export const seasonWeights = uniform(new THREE.Vector4(0, 1, 0, 0))
+const seasonTarget = new THREE.Vector4(0, 1, 0, 0)
+let seasonClock = -1
+/** Seconds a change of season takes to show. */
+const SEASON_FADE_SECONDS = 2.5
+
 /** Advance shared season uniforms (idempotent per timestamp). */
 export function updateTreeSeason(elapsedSeconds: number) {
   seasonCycle.update(elapsedSeconds)
+  const season = seasonCycle.season
+  seasonTarget.set(
+    season === Season.Spring ? 1 : 0,
+    season === Season.Summer ? 1 : 0,
+    season === Season.Autumn ? 1 : 0,
+    season === Season.Winter ? 1 : 0
+  )
+  if (seasonTarget.lengthSq() === 0) seasonTarget.set(0, 1, 0, 0)
+  const weights = seasonWeights.value as THREE.Vector4
+  // The first call, and any long pause, lands on the season at once.
+  const dt = seasonClock < 0 ? Infinity : elapsedSeconds - seasonClock
+  seasonClock = elapsedSeconds
+  if (dt <= 0) return
+  const step = dt > 5 ? 1 : Math.min(dt / SEASON_FADE_SECONDS, 1)
+  // A fixed share of the remaining way would never arrive; move at a steady rate.
+  const distance = Math.hypot(
+    weights.x - seasonTarget.x,
+    weights.y - seasonTarget.y,
+    weights.z - seasonTarget.z,
+    weights.w - seasonTarget.w
+  )
+  if (distance < 1e-4 || step >= 1) weights.copy(seasonTarget)
+  else weights.lerp(seasonTarget, Math.min((step * Math.SQRT2) / distance, 1))
+}
+
+/**
+ * Shader node: 1 where a broadleaf crown has dropped its leaves, by the cell
+ * of the crown `position` (tree space) falls in. Some go in autumn, most are
+ * gone in winter.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- TSL nodes are untyped at this level
+export function leafDropped(position: any): any {
+  const cell = position.mul(1.4).floor()
+  const chance = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))).mul(43758.5453))
+  const gone = seasonWeights.z.mul(0.22).add(seasonWeights.w.mul(0.8))
+  return step(chance, gone)
 }
 
 /**
@@ -289,27 +338,67 @@ export function applySeasonLeafColor(
     conifer.assign(mix(conifer, blueGreen, smoothstep(0.55, 0.9, perTree2).mul(0.6)))
     // Value spread between neighbours, so a stand is not one flat tone.
     conifer.mulAssign(mix(float(0.84), float(1.1), perTree2))
-    const ezNeedle = mix(seasonUniforms.uEvergreenColorA, seasonUniforms.uEvergreenColorB, blend)
-    const ezNeedleLuma = dot(ezNeedle, lumaWeights).max(0.001)
-    const coniferLuma = dot(conifer, lumaWeights)
-    const needle = mix(conifer, ezNeedle.mul(coniferLuma.div(ezNeedleLuma)), 0.25)
+    const spring = seasonWeights.x
+    const autumn = seasonWeights.z
+    const winter = seasonWeights.w
+    // A season colour is a hue at a brightness given relative to the summer
+    // crown. The brightness is set apart from the hue because a fresh green or
+    // an autumn gold, taken as it is, is several times brighter than a crown
+    // and turns it lime or neon under the afternoon sun.
+    const hueAt = (hex: number, luminance: LooseNode): LooseNode => {
+      const c = new THREE.Color(hex)
+      const own = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+      return vec3(c.r / own, c.g / own, c.b / own).mul(luminance)
+    }
 
-    // Broadleaf: summer olive, and only some trees turn. The ez-tree autumn
-    // palette is pure orange / gold, so it is desaturated and darkened into
-    // muted russet / ochre before it is used as an accent.
-    const summerColor = new THREE.Color(0x334a28)
+    // Conifers keep their needles and stay green, but not the same green:
+    // - spring: the new growth at the tip of every sprig is light and fresh;
+    // - autumn: the old needles inside yellow, the crown leans olive;
+    // - winter: darker and bluer, the green of a cold forest.
+    const coniferLuma = dot(conifer, lumaWeights)
+    const sprigTip = smoothstep(0.45, 1, uv().y)
+    const needle = conifer.toVar()
+    needle.assign(
+      mix(needle, hueAt(0x8fb244, coniferLuma.mul(1.9)), spring.mul(mix(float(0.12), float(0.7), sprigTip)))
+    )
+    needle.assign(
+      mix(
+        needle,
+        hueAt(0x8a7426, coniferLuma.mul(1.15)),
+        autumn.mul(mix(float(0.5), float(0.18), sprigTip)).mul(mix(float(0.7), float(1.2), stand))
+      )
+    )
+    needle.assign(mix(needle, hueAt(0x2d4a4c, coniferLuma.mul(0.72)), winter.mul(0.7)))
+
+    // Broadleaves change outright.
+    const summerColor = new THREE.Color(0x35502a)
     const summerLuminance = 0.2126 * summerColor.r + 0.7152 * summerColor.g + 0.0722 * summerColor.b
-    const summerOlive = color(summerColor)
-    const ezLeaf = mix(seasonUniforms.uLeafColorA, seasonUniforms.uLeafColorB, perTree2)
-    const ezLeafLuma = dot(ezLeaf, lumaWeights).max(0.001)
-    // Hue from the season palette, brightness from the summer leaf: the stock
-    // autumn colours are several times brighter than a green crown, and a tree
-    // half way between the two came out lime.
-    const turnedLuma = float(summerLuminance * 1.3)
-    const tamedLeaf = mix(vec3(ezLeafLuma), ezLeaf, 0.5).mul(turnedLuma.div(ezLeafLuma))
-    // Only a few broadleaves turn; scattered orange crowns read as dead trees.
-    const turned = smoothstep(0.62, 0.9, perTree)
-    const broadleaf = mix(summerOlive, tamedLeaf, turned)
+    const summerLeaf = color(summerColor)
+    // Spring: light yellow-green, a little different from tree to tree.
+    const springLeaf = mix(
+      hueAt(0x55ad42, float(summerLuminance * 1.6)),
+      hueAt(0x72c056, float(summerLuminance * 1.8)),
+      perTree2
+    )
+    // Autumn: each tree its own way along gold, orange, russet. A few are late
+    // and still yellow-green.
+    const gold = hueAt(0xcfa233, float(summerLuminance * 2.1))
+    const orange = hueAt(0xc27430, float(summerLuminance * 1.6))
+    const russet = hueAt(0x94482c, float(summerLuminance * 1.1))
+    const turnedLeaf = mix(
+      mix(gold, orange, smoothstep(0.25, 0.5, perTree2)),
+      russet,
+      smoothstep(0.62, 0.85, perTree2)
+    )
+    const lateLeaf = hueAt(0x8f9a30, float(summerLuminance * 1.6))
+    const autumnLeaf = mix(lateLeaf, turnedLeaf, smoothstep(0.14, 0.3, perTree))
+    // Winter: what is left on the twigs is dry and brown.
+    const winterLeaf = hueAt(0x625546, float(summerLuminance * 0.9))
+    const broadleaf = summerLeaf
+      .mul(seasonWeights.y)
+      .add(springLeaf.mul(spring))
+      .add(autumnLeaf.mul(autumn))
+      .add(winterLeaf.mul(winter))
 
     const seasonal = mix(broadleaf, needle, evergreen).mul(detail).mul(leafTint).mul(crownShade)
     // The curated palette carries most of the colour; the (lifted) map albedo

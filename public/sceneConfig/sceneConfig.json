@@ -31,6 +31,10 @@
     "collision": true,
     "collisionClearance": 3
   },
+  "night": {
+    "lights": true,
+    "lightIntensity": 1
+  },
   "atmosphere": {
     "timeOfDay": 17,
     "dayOfYear": 317,

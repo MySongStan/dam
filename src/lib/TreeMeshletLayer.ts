@@ -11,6 +11,7 @@ import {
   positionLocal,
   positionWorld,
   sin,
+  positionGeometry,
   smoothstep,
   uniform,
   uv
@@ -18,6 +19,7 @@ import {
 import { thinFoliagePlacements, type FoliagePlacement } from './FoliagePoints'
 import {
   applySeasonLeafColor,
+  leafDropped,
   measureLeafLuminance,
   setSeasonLeafMeanLuminance,
   isEvergreenPreset,
@@ -309,7 +311,11 @@ function makeLeafMaterial(
 
   material.alphaTestNode = Fn(() => {
     const distance = length(positionWorld.sub(cameraPosition))
-    return mix(float(0.3), float(0.12), smoothstep(350, 1100, distance))
+    const threshold = mix(float(0.3), float(0.12), smoothstep(350, 1100, distance))
+    if (opts.evergreen) return threshold
+    // A broadleaf drops part of its crown in autumn and most of it in winter:
+    // above 1 nothing of the card passes.
+    return threshold.add(leafDropped(positionGeometry).mul(2))
   })()
 
   // material.color multiplies the map before the season colour sees it.

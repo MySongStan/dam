@@ -15,7 +15,7 @@ import { AtmosphereContext, AtmosphereLight, AtmosphereLightNode, aerialPerspect
 import { Ellipsoid, Geodetic, radians } from '@takram/three-geospatial'
 import { lensFlare, type LensFlareNode } from '@takram/three-geospatial/webgpu'
 import BloomNode, { bloom } from 'three/addons/tsl/display/BloomNode.js'
-import { add, cameraPosition, color, context, Fn, materialColor, mrt, output, pass, renderOutput, vec4 } from 'three/tsl'
+import { add, cameraPosition, color, context, Fn, materialColor, mrt, output, pass, renderOutput, vec4, diffuseColor } from 'three/tsl'
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js'
 import * as TSL from 'three/tsl'
 import {
@@ -26,6 +26,14 @@ import {
 } from '../lib/ReservoirWater'
 import { bakeFloodField, floodSurfaceAt } from '../lib/ReservoirFlood'
 import { createTerrainCollision, type TerrainCollisionHandle } from '../lib/TerrainCollision'
+import {
+  createNightLights,
+  spreadPointsOver,
+  type NightLamp,
+  type NightLightsHandle
+} from '../lib/NightLights'
+import { createNightSky } from '../lib/NightSky'
+import { collectPavements } from '../lib/RoadHighlight'
 import { SunGlareNode } from '../lib/SunGlareNode'
 import { createBacklightVeil, type BacklightVeilHandle } from '../lib/BacklightVeil'
 import { createCloudMirror, type CloudMirrorHandle } from '../lib/CloudMirror'
@@ -141,6 +149,8 @@ const waterRiseMax = ref(0)
 const waterRising = ref(false)
 /** Whether the raised pool is painted by depth class. */
 const waterDepthShown = ref(true)
+/** Whether the scene is switched to its night view. */
+const nightMode = ref(false)
 
 const statsFps = ref('0')
 const statsFrameMs = ref('0.0')
@@ -259,6 +269,21 @@ const TREE_SHADE_STRENGTH = 0.6
 /** The thrown shadow is sampled at most this far toward the sun, in metres. */
 const TREE_SHADE_MAX_REACH = 30
 let roadHighlight: RoadHighlightHandle | null = null
+/** Lamps and floodlight after dark. */
+let nightLights: NightLightsHandle | null = null
+let nightSky: ReturnType<typeof createNightSky> | null = null
+/** Moonlight: a dim sky fill and a dim direction, so the land keeps its shape at night. */
+let nightFill: THREE.HemisphereLight | null = null
+let moonLight: THREE.DirectionalLight | null = null
+const NIGHT_FILL_INTENSITY = 0.3
+const MOON_LIGHT_INTENSITY = 0.16
+const nightLighting = { enabled: true, intensity: 1 }
+/** Hour the night view shows, and the hour to go back to when it is left. */
+const NIGHT_VIEW_HOUR = 21
+let hourBeforeNight = 17
+let roadModel: THREE.Object3D | null = null
+let damModel: THREE.Object3D | null = null
+let towerModel: THREE.Object3D | null = null
 let towerReveal: TowerLayerHandle | null = null
 let meshletPipeline: MeshletDrawingPipeline | null = null
 let standardPipeline: THREE.StandardDrawingPipeline | null = null
@@ -1098,6 +1123,10 @@ function buildCurrentSceneConfig(): SceneConfig {
       collision: cameraCollision.enabled,
       collisionClearance: cameraCollision.clearance
     },
+    night: {
+      lights: nightLighting.enabled,
+      lightIntensity: nightLighting.intensity
+    },
     atmosphere: {
       timeOfDay: atmosphereTimeOfDay,
       dayOfYear: atmosphereDayOfYear,
@@ -1196,6 +1225,14 @@ function applyCameraConfigFromScene(cfg: SceneConfig) {
 
 function applySceneConfig(cfg: SceneConfig) {
   applyCameraConfigFromScene(cfg)
+
+  if (cfg.night) {
+    if (typeof cfg.night.lights === 'boolean') nightLighting.enabled = cfg.night.lights
+    if (typeof cfg.night.lightIntensity === 'number' && cfg.night.lightIntensity >= 0) {
+      nightLighting.intensity = cfg.night.lightIntensity
+    }
+    applyNightLighting()
+  }
 
   if (cfg.atmosphere) {
     if (typeof cfg.atmosphere.dayOfYear === 'number') setAtmosphereDay(cfg.atmosphere.dayOfYear)
@@ -1721,12 +1758,114 @@ function refreshTreeShade() {
   applySunIntensity()
 }
 
+function applyNightLighting() {
+  if (!nightLights) return
+  nightLights.enabled = nightLighting.enabled
+  nightLights.intensity = nightLighting.intensity
+}
+
+function meshesOf(root: THREE.Object3D | null): THREE.Mesh[] {
+  const meshes: THREE.Mesh[] = []
+  root?.traverse((object) => {
+    const mesh = object as THREE.Mesh
+    if (mesh.isMesh && mesh.geometry && mesh.name !== 'RoadHighlight') meshes.push(mesh)
+  })
+  return meshes
+}
+
+/**
+ * Places the lamps: street lamps along the roads, lamps on the dam crest and
+ * the intake tower, and floodlight over the dam face. Needs the road and dam
+ * models in place.
+ */
+function buildNightLamps() {
+  if (!nightLights) return
+  const lamps: NightLamp[] = []
+  const sodium = new THREE.Color(1, 0.62, 0.28)
+  const white = new THREE.Color(0.9, 0.95, 1)
+  const warmWhite = new THREE.Color(1, 0.86, 0.62)
+
+  // Street lamps: one about every 34 m of road, 8 m above the deck.
+  if (roadModel) {
+    for (const point of spreadPointsOver(collectPavements(roadModel), 34)) {
+      lamps.push({
+        position: point.setY(point.y + 8),
+        color: sodium,
+        intensity: 0.11,
+        radius: 27,
+        visible: true
+      })
+    }
+  }
+  if (damModel && damBox) {
+    const dam = meshesOf(damModel)
+    // Crest: a row of white lamps along the top.
+    const crest = damBox.max.y - 3
+    for (const point of spreadPointsOver(dam, 24, (y) => y >= crest)) {
+      lamps.push({
+        position: point.setY(point.y + 6),
+        color: white,
+        intensity: 0.12,
+        radius: 26,
+        visible: true
+      })
+    }
+    // Face: wide, soft floodlight, so the dam stands out of the dark as a whole.
+    for (const point of spreadPointsOver(dam, 70)) {
+      lamps.push({
+        position: point,
+        color: warmWhite,
+        intensity: 0.03,
+        radius: 120,
+        visible: false
+      })
+    }
+  }
+  if (towerModel) {
+    const box = new THREE.Box3().setFromObject(towerModel)
+    if (!box.isEmpty()) {
+      const top = box.max.y - 4
+      for (const point of spreadPointsOver(meshesOf(towerModel), 18, (y) => y >= top)) {
+        lamps.push({
+          position: point.setY(point.y + 3),
+          color: white,
+          intensity: 0.12,
+          radius: 28,
+          visible: true
+        })
+      }
+    }
+  }
+  nightLights.setLamps(lamps)
+  applyNightLighting()
+  applySunIntensity()
+  console.info(`夜景灯光：${lamps.length} 处光源`)
+}
+
+function setNightMode(value: boolean) {
+  if (value === nightMode.value) return
+  nightMode.value = value
+  if (value) {
+    hourBeforeNight = atmosphereTimeOfDay
+    setAtmosphereTime(NIGHT_VIEW_HOUR)
+  } else {
+    setAtmosphereTime(hourBeforeNight)
+  }
+}
+
 function applySunIntensity() {
   if (!atmosphereContext || !atmosphereLight) return
   const sinElevation = worldUpECEF
     .set(0, 1, 0)
     .transformDirection(atmosphereContext.matrixWorldToECEF.value as THREE.Matrix4)
     .dot(atmosphereContext.sunDirectionECEF.value as THREE.Vector3)
+  // Night comes on between sunset and the end of dusk; the lamps are lit a
+  // little before the sun is down.
+  const night = 1 - THREE.MathUtils.smoothstep(sinElevation, -0.14, -0.01)
+  if (nightSky) nightSky.amount.value = night
+  if (nightFill) nightFill.intensity = night * NIGHT_FILL_INTENSITY
+  if (moonLight) moonLight.intensity = night * MOON_LIGHT_INTENSITY
+  nightLights?.setOn(1 - THREE.MathUtils.smoothstep(sinElevation, -0.03, 0.06))
   atmosphereLight.intensity =
     sunIntensity * THREE.MathUtils.smoothstep(sinElevation, SUN_CUTOFF_SIN_ELEVATION, 0)
   if (heightFog) {
@@ -1842,7 +1981,14 @@ function setupAtmosphere() {
   atmosphereBackground.showStars = false
   sunGlare = new SunGlareNode()
   atmosphereBackground.sunNode = sunGlare
-  ;(scene as any).backgroundNode = atmosphereBackground
+  nightSky = createNightSky()
+  ;(scene as any).backgroundNode = add(atmosphereBackground as never, nightSky.node as never)
+  nightFill = new THREE.HemisphereLight(0x7f97d8, 0x1b2233, 0)
+  scene.add(nightFill)
+  moonLight = new THREE.DirectionalLight(0xa9c0ff, 0)
+  // From high in the south-east; no shadows, it only models the slopes.
+  moonLight.position.set(4500, 8000, 4000)
+  scene.add(moonLight)
 
   atmosphereEnvironment = skyEnvironment()
   ;(scene as any).environmentNode = atmosphereEnvironment
@@ -2317,6 +2463,23 @@ function setupDebugPanel() {
     .add(params, 'dayOfYear', 1, daysInYear(ATMOSPHERE_YEAR), 1)
     .name('日期（第几天）')
     .onChange((value) => setAtmosphereDay(value))
+  atmosphereFolder
+    .add(nightMode, 'value')
+    .name('夜景模式（21 点）')
+    .listen()
+    .onChange((value: boolean) => {
+      // The control has already flipped the flag; flip it back so the switch runs.
+      nightMode.value = !value
+      setNightMode(value)
+    })
+  atmosphereFolder
+    .add(nightLighting, 'enabled')
+    .name('夜间灯光')
+    .onChange(() => applyNightLighting())
+  atmosphereFolder
+    .add(nightLighting, 'intensity', 0, 3, 0.05)
+    .name('灯光亮度')
+    .onChange(() => applyNightLighting())
   atmosphereFolder
     .add(params, 'sunGlare', 0, 3, 0.05)
     .name('太阳光晕')
@@ -2997,7 +3160,10 @@ async function loadAllModels() {
     } else {
       setModelShadowFlags(model, url)
       interveneImportedModel(model, url)
+      if (/SM_MS_DaBa/i.test(url)) damModel = model
+      if (/SM_MS_BT/i.test(url)) towerModel = model
       if (/SM_DaoLu/i.test(url)) {
+        roadModel = model
         applyRoadTextureAnisotropy(model)
         roadHighlight?.dispose()
         roadHighlight = attachRoadHighlight(model)
@@ -3087,6 +3253,7 @@ async function loadAllModels() {
     // Before the trees are placed: only the ground is in the scene.
     await prepareTerrainCollision()
     await prepareReservoirFlood()
+    buildNightLamps()
     loadingStage.value = '布置植被…'
     loadingProgress.value = 0.84
     progressText.value = '正在按点位布置植被…'
@@ -3232,11 +3399,15 @@ async function initScene() {
     scenePass = pass(scene, camera)
     // Road highlight writes `roadGlow`. Bloom that target only, so the sunlit
     // terrain and the dam do not grow a halo. The sun still uses lens flare.
+    // `diffuseColor` is the surface colour, for the lamp light added after dark.
     const roadMrt = mrt({
       output,
-      roadGlow: vec4(0, 0, 0, 1)
+      roadGlow: vec4(0, 0, 0, 1),
+      diffuseColor
     })
     roadMrt.setBlendMode('roadGlow', new THREE.BlendMode(THREE.AdditiveBlending))
+    // Without a blend mode a see-through object would replace what is under it.
+    roadMrt.setBlendMode('diffuseColor', new THREE.BlendMode(THREE.NormalBlending))
     scenePass.setMRT(roadMrt)
     roadBloom = bloom(scenePass.getTextureNode('roadGlow'), 0.1, 0.22, 0.04)
     roadBloom.smoothWidth.value = 0.08
@@ -3255,8 +3426,14 @@ async function initScene() {
     // LUTs as the sky, so distant ridges fade into a matching blue haze (UE's
     // SkyAtmosphere aerial perspective). Sky pixels keep the background and the
     // volumetric clouds that were already drawn there.
+    nightLights = createNightLights()
+    scene.add(nightLights.object)
     aerialNode = aerialPerspective(
-      scenePass.getTextureNode('output') as never,
+      nightLights.apply(
+        scenePass.getTextureNode('output'),
+        scenePass.getTextureNode('depth'),
+        scenePass.getTextureNode('diffuseColor')
+      ) as never,
       scenePass.getTextureNode('depth') as never
     )
     aerialNode.skyNode = null
@@ -3306,6 +3483,8 @@ async function initScene() {
         get cloud() { return volumeCloud },
         get water() { return reservoirWater },
         get collision() { return terrainCollision },
+        get night() { return nightLights },
+        setNight: (value: boolean) => setNightMode(value),
         THREE,
         TSL,
         LEAF_SHEEN,
@@ -3320,6 +3499,7 @@ async function initScene() {
           rebuildPipelineOutput()
         },
         setTime: (h: number) => setAtmosphereTime(h),
+        setSeason: (id: string) => setTreeSeason(id, 0),
         rebuild: () => rebuildPipelineOutput()
       }
     }
@@ -3355,6 +3535,7 @@ async function initScene() {
           // Keep flight ticking even if a later render pass throws.
           updateCameraFlight(dt)
           keepCameraAboveGround()
+          nightLights?.update(camera)
           promoteHiResIfNeeded()
           if (reservoirWater) reservoirWater.update(dt)
           updateWaterRise(dt)
@@ -3448,6 +3629,14 @@ onBeforeUnmount(() => {
     damBox = null
     reservoirPool = null
     terrainCollision = null
+    nightLights?.dispose()
+    nightLights = null
+    nightSky = null
+    nightFill = null
+    moonLight = null
+    roadModel = null
+    damModel = null
+    towerModel = null
     waterRiseGoal = null
   }
   if (cloudMirror) {
@@ -3610,6 +3799,14 @@ onBeforeUnmount(() => {
     >
       {{ showDebugUi ? '隐藏调试' : '显示调试' }}
     </button>
+    <button
+      v-if="!loading && !errorMessage && !sceneLoading && !introFlying"
+      type="button"
+      class="debug-toggle night-toggle"
+      @click="setNightMode(!nightMode)"
+    >
+      {{ nightMode ? '切到白天' : '切到夜景' }}
+    </button>
     <div v-if="showDebugUi && !loading && !errorMessage && !sceneLoading && !introFlying" class="status-panel">
       <div class="status-text">{{ progressText }}</div>
       <div v-if="failedModels.length" class="status-error">
@@ -3712,6 +3909,10 @@ onBeforeUnmount(() => {
   color: #f5f7fa;
   font: 13px 'Noto Sans SC', sans-serif;
   cursor: pointer;
+}
+
+.night-toggle {
+  right: 104px;
 }
 
 .boot-overlay {

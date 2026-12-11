@@ -14,6 +14,7 @@ import {
   cameraProjectionMatrix,
   cameraViewMatrix,
   cameraWorldMatrix,
+  diffuseColor,
   exp,
   float,
   fract,
@@ -24,6 +25,7 @@ import {
   min,
   mix,
   modelWorldMatrix,
+  mrt,
   mx_noise_float,
   normalView,
   output,
@@ -103,19 +105,21 @@ export interface ReservoirWaterParams {
  * of the one before it (0 for the first) up to its own `limit` in metres.
  */
 export const FLOOD_DEPTH_CLASSES: ReadonlyArray<{ limit: number; color: string; label: string }> = [
-  { limit: 5, color: '#c9f0ff', label: '0 – 5 m' },
-  { limit: 10, color: '#74cdf7', label: '5 – 10 m' },
-  { limit: 20, color: '#2f93e6', label: '10 – 20 m' },
-  { limit: 40, color: '#2456c4', label: '20 – 40 m' },
-  { limit: Infinity, color: '#2b1f86', label: '40 m 以上' }
+  { limit: 5, color: '#d7f0e4', label: '0 – 5 m' },
+  { limit: 10, color: '#9ad6cb', label: '5 – 10 m' },
+  { limit: 20, color: '#58aec2', label: '10 – 20 m' },
+  { limit: 40, color: '#347cae', label: '20 – 40 m' },
+  { limit: Infinity, color: '#24508c', label: '40 m 以上' }
 ]
 /** How much of the lit water (ripples, reflection) is left under the depth colours. */
-const DEPTH_COLOR_COVER = 0.82
+const DEPTH_COLOR_COVER = 0.8
 /**
  * The depth colours are fixed colours, not lit surfaces: this brings them from
  * the swatch to what the scene's exposure turns back into about that swatch.
  */
-const DEPTH_COLOR_SCALE = 0.2
+const DEPTH_COLOR_SCALE = 0.17
+/** Strength of the pale line drawn where one depth class meets the next. */
+const DEPTH_LINE_STRENGTH = 0.45
 
 export interface ReservoirPoolInfo {
   /** World height of the river surface at the dam, where the pool starts. */
@@ -752,11 +756,17 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   material.outputNode = Fn(() => {
     const depth = floodDepth(positionWorld).toVar()
     const edge = max(fwidth(depth), 0.05)
+    // The scene's tone curve deepens and saturates a dark colour, so a swatch
+    // is lifted and greyed a little first, to come out as itself.
     const swatch = (hex: string) => {
       const linear = new THREE.Color(hex)
-      return vec3(linear.r, linear.g, linear.b)
+      const grey = 0.2126 * linear.r + 0.7152 * linear.g + 0.0722 * linear.b
+      linear.lerp(new THREE.Color(grey, grey, grey), 0.3)
+      return vec3(linear.r + 0.035, linear.g + 0.035, linear.b + 0.035)
     }
     const classColor = swatch(FLOOD_DEPTH_CLASSES[0].color).toVar()
+    // 1 on the line between two classes, about a pixel and a half wide.
+    const line = float(0).toVar()
     for (let i = 1; i < FLOOD_DEPTH_CLASSES.length; i++) {
       const from = FLOOD_DEPTH_CLASSES[i - 1].limit
       classColor.assign(
@@ -766,10 +776,17 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
           smoothstep(float(from).sub(edge), float(from).add(edge), depth)
         )
       )
+      line.assign(max(line, smoothstep(edge.mul(2.5), edge, abs(depth.sub(from)))))
     }
+    classColor.assign(mix(classColor, vec3(1), line.mul(DEPTH_LINE_STRENGTH)))
     const cover = depthTint.mul(onPool).mul(floodReach(positionWorld)).mul(DEPTH_COLOR_COVER)
     return vec4(mix(output.rgb, classColor.mul(DEPTH_COLOR_SCALE), cover), output.a)
   })()
+
+  // Lamp light after dark is added to the scene pass's surface colours. Water
+  // is not a matt surface that would show it: it covers what is under it with
+  // black there, so the lamps light the banks and not the lake.
+  material.mrtNode = mrt({ diffuseColor: vec4(0, 0, 0, diffuseColor.a) })
 
   // Follows the mirrored line of sight across the screen until it goes behind
   // something that is drawn there, and reflects that instead of the sky.

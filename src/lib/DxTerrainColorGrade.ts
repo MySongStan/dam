@@ -8,6 +8,7 @@
  */
 import * as THREE from 'three/webgpu'
 import type { TreeShadeMask } from './TreeShadeMask'
+import { seasonWeights } from './TreeSeason'
 import {
   Fn,
   float,
@@ -93,6 +94,8 @@ function buildDxTerrainColorGrade() {
   const shadeInverseSize = uniform(new THREE.Vector2())
   /** Metres toward the sun, to the middle of a tree's shadow. */
   const shadeShift = uniform(new THREE.Vector2())
+  /** How far the plant cover in the photo follows the season; 0 keeps the photo. */
+  const seasonTint = uniform(1)
   /** How much of the ground colour the shade removes; 0 turns it off. */
   const treeShadeStrength = uniform(0)
   /** Weight of the thrown shadow: 1 in full sun, 0 after sunset. */
@@ -171,6 +174,25 @@ function buildDxTerrainColorGrade() {
     )
     rgb.assign(rgb.mul(macroGain).mul(macroTint).max(0))
 
+    // Seasons: what is green in the photo is plant cover and follows the year.
+    // Spring is fresher, autumn turns to straw and ochre, winter is dry and
+    // pale. Bare soil, rock and concrete keep their colour.
+    const seasonLuma = rgb.dot(vec3(0.2126, 0.7152, 0.0722))
+    const plant = smoothstep(
+      0.02,
+      0.22,
+      rgb.g.sub(max(rgb.r, rgb.b)).div(seasonLuma.add(0.02))
+    )
+    const springCover = rgb.mul(vec3(0.93, 1.1, 0.86))
+    const autumnCover = mix(rgb, vec3(seasonLuma).mul(vec3(1.3, 1.04, 0.52)), 0.32)
+    const winterCover = mix(rgb, vec3(seasonLuma).mul(vec3(1.1, 1.0, 0.8)).mul(0.92), 0.6)
+    const cover = rgb
+      .mul(seasonWeights.y)
+      .add(springCover.mul(seasonWeights.x))
+      .add(autumnCover.mul(seasonWeights.z))
+      .add(winterCover.mul(seasonWeights.w))
+    rgb.assign(mix(rgb, cover, plant.mul(seasonTint)))
+
     // Soft-cap luminance inside the natural albedo range.
     const outLuma = rgb.dot(vec3(0.2126, 0.7152, 0.0722)).max(1e-4)
     const knee = albedoCeiling.mul(0.7)
@@ -199,6 +221,7 @@ function buildDxTerrainColorGrade() {
       hueShift,
       slopeTint,
       macroVariation,
+      seasonTint,
       albedoCeiling,
       deMagenta,
       nearBlack,
