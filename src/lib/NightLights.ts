@@ -26,6 +26,7 @@ import {
   vec3,
   vec4
 } from 'three/tsl'
+import { readSnowHold } from './RoadSurface'
 import { weatherState } from './WeatherState'
 
 /**
@@ -42,6 +43,12 @@ import { weatherState } from './WeatherState'
  *
  * What it leaves out: a lamp casts no shadow, and its light does not know
  * which way a surface faces.
+ *
+ * The glow drawn around a lamp is light in the air, not on the surface behind
+ * it. So that a later pass can tell the two apart (`WeatherGround.ts` must not
+ * turn a glow in front of a snowfield into white snow), the points of light
+ * leave the brightness they add in the alpha of the picture: every surface
+ * writes 1 there, and a glow adds its luminance on top.
  */
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- TSL nodes are untyped at this level
@@ -69,6 +76,14 @@ export interface NightLightsHandle {
    * scene pass's picture, depth and surface-colour textures.
    */
   apply: (color: ShaderNode, depth: ShaderNode, diffuse: ShaderNode) => ShaderNode
+  /**
+   * The lamp light that falls on a place in the world (vec3), before the
+   * colour of what it falls on; black by day. For a pass that puts something
+   * of its own colour on the ground (lying snow) and has to light it.
+   */
+  light: (world: ShaderNode) => ShaderNode
+  /** Light off a surface (vec3) eased toward the ceiling lamp light is held under. */
+  ease: (lit: ShaderNode) => ShaderNode
   /** Replaces all lamps. */
   setLamps: (lamps: NightLamp[]) => void
   /** How far the lamps are switched on, 0 (day) to 1 (night). */
@@ -107,6 +122,7 @@ const POINT_MIST_SPREAD = 2.4
 const MOON_SHAPING = 0.45
 /** How much of a surface's colour is lost by moonlight. */
 const MOON_GREYING = 0.6
+const LUMA = vec3(0.2126, 0.7152, 0.0722)
 
 function blankField(): THREE.DataTexture {
   const map = new THREE.DataTexture(new Uint16Array(4), 1, 1, THREE.RGBAFormat, THREE.HalfFloatType)
@@ -241,8 +257,12 @@ export function createNightLights(): NightLightsHandle {
       return halo.mul(mix(float(0.3), float(0.55), misted)).add(core)
     })()
     const light = tint.mul(shape).mul(on).mul(strength)
-    material.colorNode = light.mul(1.4)
-    material.opacityNode = float(1)
+    // Drawn additively as colour × opacity, and the opacity adds up in the
+    // picture's alpha: the opacity is the luminance of the glow, the colour
+    // the lamp's own at a luminance of 1. Their product is `light × 1.4`.
+    const tintLuma = max(tint.dot(LUMA), 1e-3)
+    material.colorNode = tint.div(tintLuma)
+    material.opacityNode = tintLuma.mul(shape).mul(on).mul(strength).mul(1.4)
     material.transparent = true
     material.blending = THREE.AdditiveBlending
     material.depthWrite = false
@@ -331,29 +351,40 @@ export function createNightLights(): NightLightsHandle {
     fieldBase.value = base
   }
 
+  const lightAt = (world: ShaderNode): ShaderNode => {
+    const at = vec2(world.x, world.z).sub(fieldMin).div(fieldSize)
+    const inside = at.x
+      .greaterThan(0)
+      .and(at.x.lessThan(1))
+      .and(at.y.greaterThan(0))
+      .and(at.y.lessThan(1))
+    const lamp = fieldMap.sample(at)
+    const near = smoothstep(
+      float(HEIGHT_REACH * 2),
+      float(HEIGHT_REACH),
+      abs(world.y.sub(fieldBase).sub(lamp.a))
+    )
+    return inside.select(lamp.rgb.mul(near).mul(on).mul(strength), vec3(0))
+  }
+  // Many lamps overlap on a pale surface (a concrete face under floodlight),
+  // and pale concrete is many times lighter than a hillside under the same
+  // moon: the sum is eased toward a ceiling instead of burning out.
+  const ease = (lit: ShaderNode): ShaderNode =>
+    lit.div(lit.r.add(lit.g).add(lit.b).div(3).mul(LIGHT_KNEE).add(1))
+
   const handle: NightLightsHandle = {
     object,
     get lampCount() {
       return lampCount
     },
+    light: lightAt,
+    ease,
     apply(color, depth, diffuse) {
       return Fn(() => {
         const scene = color.toVar()
         const viewPosition = getViewPosition(screenUV, depth.r, projectionInverse)
         const world = cameraWorld.mul(vec4(viewPosition, 1)).xyz
-        const at = vec2(world.x, world.z).sub(fieldMin).div(fieldSize)
-        const inside = at.x
-          .greaterThan(0)
-          .and(at.x.lessThan(1))
-          .and(at.y.greaterThan(0))
-          .and(at.y.lessThan(1))
-        const lamp = fieldMap.sample(at)
-        const near = smoothstep(
-          float(HEIGHT_REACH * 2),
-          float(HEIGHT_REACH),
-          abs(world.y.sub(fieldBase).sub(lamp.a))
-        )
-        const lamps = inside.select(lamp.rgb.mul(near).mul(on).mul(strength), vec3(0))
+        const lamps = lightAt(world)
         // Moonlight and the glow of the night sky, on every surface: a little
         // more on the side that faces the moon, so that slopes keep their shape.
         const facet = normalize(cross(dFdx(world), dFdy(world)))
@@ -362,17 +393,13 @@ export function createNightLights(): NightLightsHandle {
         const moonward = dot(normal, weatherState.moonDirection).mul(MOON_SHAPING).add(1 - MOON_SHAPING)
         // By moonlight the eye sees little colour.
         // Water marks itself with a surface colour below 0: no lamp light on it.
-        const surface = max(diffuse.rgb, vec3(0))
-        const grey = surface.dot(vec3(0.2126, 0.7152, 0.0722))
+        // A road in snowfall carries its wheel tracks in the same colour.
+        const written = max(diffuse.rgb, vec3(0)).toVar()
+        const surface = readSnowHold(written).albedo.toVar()
+        const grey = surface.dot(LUMA)
         const pale = mix(surface, vec3(grey), MOON_GREYING)
-        const lit = surface.mul(lamps).add(pale.mul(ambient).mul(moonward))
-        // Many lamps overlap on a pale surface (a concrete face under
-        // floodlight), and pale concrete is many times lighter than a hillside
-        // under the same moon: the sum is eased toward a ceiling instead of
-        // burning out.
-        const sum = lit.r.add(lit.g).add(lit.b).div(3)
-        const eased = lit.div(sum.mul(LIGHT_KNEE).add(1))
-        return vec4(scene.rgb.add(eased), scene.a)
+        const lit = surface.mul(lamps).add(pale.mul(ambient).mul(moonward)).toVar()
+        return vec4(scene.rgb.add(ease(lit)), scene.a)
       })()
     },
     setLamps(lamps) {

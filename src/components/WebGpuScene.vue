@@ -51,7 +51,7 @@ import { createTreeScatter, type TreeScatterHandle } from '../lib/TreeScatterLay
 import { createTreeMeshlet, type TreeMeshletHandle } from '../lib/TreeMeshletLayer'
 import { attachRoadHighlight, type RoadHighlightHandle } from '../lib/RoadHighlight'
 import { attachTowerLayerReveal, type TowerLayerHandle } from '../lib/TowerLayerReveal'
-import { isDaBaRoadMesh, isRoadAsphaltMaterial } from '../lib/RoadSurface'
+import { attachRoadSnowTracks, isDaBaRoadMesh, isRoadAsphaltMaterial } from '../lib/RoadSurface'
 import {
   Season,
   SEASON_LABELS,
@@ -3580,6 +3580,8 @@ async function loadAllModels() {
     } else {
       setModelShadowFlags(model, url)
       interveneImportedModel(model, url)
+      // Roads keep their wheel tracks clear when snow lies (before the first draw).
+      if (/SM_DaoLu|SM_MS_DaBa/i.test(url)) attachRoadSnowTracks(model)
       if (/SM_MS_DaBa/i.test(url)) damModel = model
       if (/SM_MS_BT/i.test(url)) towerModel = model
       if (/SM_DaoLu/i.test(url)) {
@@ -3880,7 +3882,8 @@ async function initScene() {
           scenePass.getTextureNode('diffuseColor')
         ),
         scenePass.getTextureNode('depth'),
-        scenePass.getTextureNode('diffuseColor')
+        scenePass.getTextureNode('diffuseColor'),
+        nightLights
       ) as never,
       scenePass.getTextureNode('depth') as never
     )

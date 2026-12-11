@@ -25,6 +25,7 @@ import {
   vec3,
   vec4
 } from 'three/tsl'
+import { readSnowHold } from './RoadSurface'
 import { weatherState } from './WeatherState'
 
 /**
@@ -42,13 +43,24 @@ import { weatherState } from './WeatherState'
  * here; trees take their snow in their own material. (Far away, where rough
  * ground is as much of a jumble as a canopy, snow alone lies on both.)
  *
+ * Snow under a lamp is lit by the lamp in the lamp's own colour, and on a road
+ * it leaves the wheel tracks bare: the road sheets say where (`RoadSurface.ts`).
+ *
  * Cost per pixel: the centre of each of the three textures, four more depth
- * taps, two noise calls and seven small hashes. Every texture read and
+ * taps, one of the lamps' map, two noise calls and seven small hashes. Every texture read and
  * derivative is taken first, outside any branch; the only branches are the
  * ones that pick between two values already worked out.
  */
 
 type ShaderNode = any // eslint-disable-line @typescript-eslint/no-explicit-any
+
+/** The lamps lit after dark (`NightLights.ts`), as far as the snow has to know them. */
+export interface GroundLamps {
+  /** Lamp light that falls on a place in the world (vec3), before the colour of what it falls on. */
+  light: (world: ShaderNode) => ShaderNode
+  /** Light off a surface (vec3) eased toward the ceiling lamp light is held under. */
+  ease: (lit: ShaderNode) => ShaderNode
+}
 
 // --- Reading the surface -------------------------------------------------------
 
@@ -176,6 +188,20 @@ const SNOW_LIGHT_FLOOR = 0.4
  */
 const SNOW_RADIANCE_KNEE = 0.1
 const SNOW_RADIANCE_CEILING = 0.17
+/**
+ * How much of the lamp light that falls on snow it gives back, next to what
+ * its whiteness alone would. Snow is twenty times lighter than asphalt, and at
+ * full strength every lamp would stand in a burnt-out pool. The light keeps
+ * the lamp's colour: under a sodium lamp snow is amber, not white.
+ */
+const SNOW_LAMP_SHARE = 0.4
+/**
+ * Snow that traffic has half cleared is slush: darker than clean snow by this
+ * share where half of it is gone.
+ */
+const SLUSH_DARKEN = 0.45
+/** How wet the road is where traffic has cleared the snow off it, 0..1 (as `wet` in rain). */
+const TRACK_WET = 0.7
 /** Size of a grain of the snow's surface, metres. */
 const SNOW_GRAIN_METRES = 0.04
 /** How much grains differ in brightness, as a share of the snow's own. */
@@ -360,8 +386,15 @@ export function createWeatherGround(options: {
   /** uniform vec3: the camera's world position */
   eye: ShaderNode
 }): {
-  /** `color`: lit scene (vec4 texture node). `depth`: scene depth texture node. `diffuse`: surface colours (vec4 texture node; rgb is below 0 on water). Returns vec4. */
-  apply: (color: ShaderNode, depth: ShaderNode, diffuse: ShaderNode) => ShaderNode
+  /**
+   * `color`: lit scene (vec4 texture node; its alpha is 1 plus the luminance
+   * of any lamp glow drawn over the surface). `depth`: scene depth texture
+   * node. `diffuse`: surface colours (vec4 texture node; rgb is below 0 on
+   * water, and holds a road's wheel tracks, see `readSnowHold`). `lamps`: the
+   * lamps whose light `color` already holds, so that snow can be lit by them
+   * in their own colour. Returns vec4.
+   */
+  apply: (color: ShaderNode, depth: ShaderNode, diffuse: ShaderNode, lamps?: GroundLamps) => ShaderNode
 } {
   const { reversedDepth, cameraWorld, projectionInverse, eye } = options
   const { rain, wet, snowCover, skyColor } = weatherState
@@ -403,14 +436,18 @@ export function createWeatherGround(options: {
   }
 
   return {
-    apply(color, depth, diffuse) {
+    apply(color, depth, diffuse, lamps) {
       return Fn(() => {
         // Everything read from a texture and every derivative is taken here,
         // into variables, before anything is chosen between.
         const scene = color.toVar()
         // Water marks itself with a surface colour below 0.
         const surfaceMark = diffuse.r.toVar()
-        const albedo = max(diffuse.rgb, 0).toVar()
+        const written = max(diffuse.rgb, 0).toVar()
+        // A road in snowfall writes, with its colour, where traffic keeps the snow off it.
+        const surface = readSnowHold(written)
+        const albedo = surface.albedo.toVar()
+        const cleared = surface.hold.toVar()
         const centreDepth = depth.r.toVar()
         const isSurface = isSurfaceDepth(centreDepth)
 
@@ -464,6 +501,15 @@ export function createWeatherGround(options: {
         const sceneLuma = luminance(scene.rgb).toVar()
         const albedoLuma = luminance(albedo).toVar()
         const skyLuma = luminance(skyColor).toVar()
+        // The glow around a lamp is light in the air in front of the surface,
+        // and left its luminance in the picture's alpha (on top of the 1 every
+        // surface writes). That share of the pixel is not light on the ground:
+        // snow is not lit by it, and it is still there over the snow.
+        const glowShare = saturate(max(scene.a.sub(1), 0).div(max(sceneLuma, TINY))).toVar()
+        const glow = scene.rgb.mul(glowShare)
+        // The lamp light that falls here, and what the bare surface made of it.
+        const lampLight = lamps ? lamps.light(world).toVar() : vec3(0)
+        const lampOnBare = lamps ? luminance(lamps.ease(albedo.mul(lampLight))) : float(0)
         // Water and sprites have no surface colour: nothing lies on them.
         const solid = flag(isSurface).mul(smoothstep(WATER_MARK_FULL, 0, surfaceMark)).toVar()
         /** Ground whose facing can be trusted: what puddles, splashes and nearby snow go on. */
@@ -500,14 +546,19 @@ export function createWeatherGround(options: {
           .mul(1 + SNOW_PATCHINESS * 0.5)
           .sub(need)
           .toVar()
-        const lying = smoothstep(0, SNOW_EDGE, snowDepth)
+        const fallen = smoothstep(0, SNOW_EDGE, snowDepth)
           .mul(mix(float(SNOW_DUSTING_OPACITY), float(1), smoothstep(0, SNOW_DEEP, snowDepth)))
           .mul(snowGround)
+          .toVar()
+        // On a road, traffic has cleared part of what fell.
+        const lying = fallen.mul(float(1).sub(cleared))
+        const slush = cleared.mul(float(1).sub(cleared)).mul(4)
 
         // The light that reached the surface, from how bright it came out for
         // the colour it has. Where that colour is dark the ratio is unsteady,
-        // and the estimate leans toward the light of the weather sky.
-        const light = sceneLuma
+        // and the estimate leans toward the light of the weather sky. Lamp
+        // light is left out: it has a colour, and is added to the snow below.
+        const light = max(sceneLuma.mul(float(1).sub(glowShare)).sub(lampOnBare), 0)
           .add(skyLuma.mul(SNOW_LIGHT_ALBEDO_GUARD))
           .div(albedoLuma.add(SNOW_LIGHT_ALBEDO_GUARD))
           .toVar()
@@ -543,6 +594,12 @@ export function createWeatherGround(options: {
         const snowPlain = mix(vec3(...SNOW_LIT_ALBEDO), vec3(...SNOW_SHADE_ALBEDO), shade)
           .mul(max(light, skyLuma.mul(SNOW_LIGHT_FLOOR)))
           .mul(float(1).add(grain).add(sparkle))
+          .add(
+            vec3(...SNOW_LIT_ALBEDO)
+              .mul(lampLight)
+              .mul(float(SNOW_LAMP_SHARE).mul(float(1).add(grain)))
+          )
+          .mul(float(1).sub(slush.mul(SLUSH_DARKEN)))
           .toVar()
         // Never blown out: past the knee the brightness rolls off toward the ceiling.
         const snowLuma = luminance(snowPlain).toVar()
@@ -555,7 +612,8 @@ export function createWeatherGround(options: {
         const snow = snowPlain.mul(heldLuma.div(max(snowLuma, TINY)))
 
         // --- Wet ground: darker and deeper in colour, on every surface ---
-        const soaked = wet.mul(solid).toVar()
+        // A road is as wet where traffic has cleared the snow off it.
+        const soaked = max(wet.mul(solid), fallen.mul(cleared).mul(TRACK_WET)).toVar()
         const deepened = mix(vec3(sceneLuma), scene.rgb, WET_SATURATION)
           .max(0)
           .mul(mix(float(1), float(WET_DARKEN), soaked))
@@ -620,7 +678,7 @@ export function createWeatherGround(options: {
 
         // --- Together: wet ground, puddles over it, spray on both, snow over all ---
         const rained = mix(wetGround.add(sheen), puddled, puddle).add(splash)
-        const result = mix(rained, snow, lying).toVar()
+        const result = mix(rained, snow.add(glow), lying).toVar()
 
         // Exactly the scene as it came in on the sky and in clear weather.
         const weathered = isSurface.and(wet.add(snowCover).add(rain).greaterThan(0))

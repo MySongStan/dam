@@ -1,14 +1,26 @@
 import * as THREE from 'three/webgpu'
 import {
+  abs,
   attribute,
+  diffuseColor,
   float,
+  floor,
   Fn,
+  fwidth,
   materialColor,
+  max,
+  min,
   mix,
+  mrt,
+  mx_noise_float,
+  smoothstep,
   texture as textureNode,
   uv,
-  vec2
+  vec2,
+  vec3,
+  vec4
 } from 'three/tsl'
+import { weatherState } from './WeatherState'
 
 /**
  * Asphalt surface for SM_DaoLu pavement meshes.
@@ -784,4 +796,214 @@ export function isDaBaRoadMesh(mesh: THREE.Mesh): boolean {
 /** Blender-authored asphalt material baked into the road GLBs. */
 export function isRoadAsphaltMaterial(mesh: THREE.Mesh): boolean {
   return /M_RoadAsphalt|RoadAsphalt/i.test(materialNameOf(mesh))
+}
+
+// --- Roads in snowfall -----------------------------------------------------------
+//
+// Lying snow is laid over the finished picture by a screen pass
+// (`WeatherGround.ts`), which knows where a pixel is in the world but not where
+// it is on a road. A road in use is not a white ribbon: tyres keep two ruts per
+// lane clear. So the road's own material works out, from its across-the-road
+// coordinate, how much of the snow traffic has cleared at each point (the
+// "hold-off"), and hands that to the screen pass inside the surface colour it
+// already writes for it.
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- TSL nodes are untyped at this level
+type ShaderNode = any
+
+/**
+ * The hold-off rides on the surface colour as whole steps of this size, a few
+ * on each of red, green and blue: a surface colour never reaches 2, so the
+ * whole part of a channel is hold-off and the rest is the colour. No hold-off
+ * leaves the colour exactly as it was. (Spread over three channels the numbers
+ * stay small, and the 16-bit target keeps the colour to a fraction of a percent.)
+ */
+const HOLD_STEP = 2
+/** Steps per channel, and so `HOLD_PER_CHANNEL ** 3 - 1` levels of hold-off in all. */
+const HOLD_PER_CHANNEL = 4
+const HOLD_LEVELS = HOLD_PER_CHANNEL ** 3 - 1
+
+/** `albedo` (vec3) with `hold` (0 snow lies as anywhere → 1 kept clear) folded in. */
+export function withSnowHold(albedo: ShaderNode, hold: ShaderNode): ShaderNode {
+  const level = floor(hold.clamp(0, 1).mul(HOLD_LEVELS).add(0.5)).toVar()
+  const high = floor(level.div(HOLD_PER_CHANNEL * HOLD_PER_CHANNEL)).toVar()
+  const rest = level.sub(high.mul(HOLD_PER_CHANNEL * HOLD_PER_CHANNEL)).toVar()
+  const middle = floor(rest.div(HOLD_PER_CHANNEL)).toVar()
+  const low = rest.sub(middle.mul(HOLD_PER_CHANNEL))
+  const ceiling = HOLD_STEP - 1 / 256
+  return min(albedo, vec3(ceiling)).add(vec3(low, middle, high).mul(HOLD_STEP))
+}
+
+/**
+ * Takes a surface colour from the scene's surface-colour target apart again:
+ * the colour itself, and how much of the snow is held off there (0 anywhere
+ * but on a road in snowfall). `surface` (a vec3 variable) must not be below 0.
+ */
+export function readSnowHold(surface: ShaderNode): { albedo: ShaderNode; hold: ShaderNode } {
+  const steps: ShaderNode = floor(surface.div(HOLD_STEP)).toVar()
+  return {
+    albedo: surface.sub(steps.mul(HOLD_STEP)),
+    hold: steps
+      .dot(vec3(1, HOLD_PER_CHANNEL, HOLD_PER_CHANNEL * HOLD_PER_CHANNEL))
+      .div(HOLD_LEVELS)
+      .clamp(0, 1)
+  }
+}
+
+/**
+ * The road sheets and where their edge lines are painted: distance from the
+ * centre line to an edge line, as a share of the sheet's width (the across
+ * coordinate runs 0..1 over the sheet). All three are painted as two lanes of
+ * about 3.7 m; the sheets differ in how much shoulder lies outside the lines.
+ */
+const ROAD_SHEETS: ReadonlyArray<{ material: RegExp; edgeLine: number }> = [
+  // road_daba_12m: the dam crest, wide shoulders.
+  { material: /^RoadMarkingDaBa$/i, edgeLine: 0.303 },
+  // road_madao_10m: the berm roads on the dam.
+  { material: /^RoadMarkingMaDao$/i, edgeLine: 0.368 },
+  // road_two_way_2lane_8m: every other road.
+  { material: /^RoadMarking$/i, edgeLine: 0.465 }
+]
+/**
+ * Metres from the centre line to an edge line as painted. Roads are modelled
+ * from 4.5 to 12 m wide with the same sheet stretched over them, so on those
+ * a "metre" below is that much shorter or longer: the tracks keep their place
+ * between the painted lines rather than their true size.
+ */
+const HALF_CARRIAGEWAY = 3.7
+/** Metres of road along one repeat of a sheet's along coordinate (all three sheets). */
+const SHEET_TILE = 16
+/** Metres from the middle of a lane to each of its two wheel tracks. */
+const WHEEL_OFFSET = 0.8
+/** `snowCover` at which snow begins to lie between the tracks, and at which the tracks are at their narrowest. */
+const TRACK_COVER_THIN = 0.4
+const TRACK_COVER_HEAVY = 1
+/**
+ * Half the width of a wheel track, metres, in thin snow and in heavy. In thin
+ * snow the two tracks of a lane run together and most of the lane is bare.
+ */
+const TRACK_HALF_THIN = 0.74
+const TRACK_HALF_HEAVY = 0.3
+/** Width of the slush at the side of a track, metres: the hold-off falls from all to none across it. */
+const TRACK_SLUSH = 0.2
+/** How far a track drifts off its line, metres, and over what length of road. */
+const TRACK_WANDER = 0.1
+const TRACK_WANDER_METRES = 30
+/**
+ * How ragged the side of a track is, metres, and the size of the bites out of
+ * it, across the road and along it: tyres drag everything out along the road.
+ */
+const TRACK_RAGGED = 0.2
+const TRACK_RAGGED_ACROSS = 0.3
+const TRACK_RAGGED_ALONG = 2.2
+/** The bites are left out where a pixel covers more road than this (across, along), and by the second gone: they would flicker. */
+const TRACK_RAGGED_PIXEL_ACROSS = [0.08, 0.25] as const
+const TRACK_RAGGED_PIXEL_ALONG = [0.7, 2] as const
+/**
+ * Snow keeps falling into the tracks: share of a track's hold-off lost in the
+ * streaks where it has settled since the last tyre (heavy snow only), and the
+ * size of a streak across and along, metres.
+ */
+const TRACK_STREAKS = 0.4
+const TRACK_STREAK_ACROSS = 0.55
+const TRACK_STREAK_ALONG = 9
+/**
+ * Between the wheel tracks traffic packs the snow down and some of the road
+ * shows through: hold-off there in thin snow and in heavy, and metres from
+ * the middle of a lane within which it applies.
+ */
+const PACKED_THIN = 0.7
+const PACKED_HEAVY = 0.16
+const PACKED_HALF = 1.35
+/**
+ * From far away the tracks are finer than a pixel. Where a pixel covers more
+ * than the first of these (metres across the road) the pattern fades into an
+ * even hold-off over both lanes, complete by the second: the road reads as a
+ * dark line with white edges instead of flickering.
+ */
+const TRACK_PIXEL_START = 0.22
+const TRACK_PIXEL_END = 0.7
+/** That even hold-off, in thin snow and in heavy. */
+const FAR_HOLD_THIN = 0.95
+const FAR_HOLD_HEAVY = 0.8
+/** Metres from the centre line at which the even hold-off starts to give way to the snow on the edges, and is gone. */
+const FAR_EDGE_START = 2.5
+const FAR_EDGE_END = 3.6
+
+/**
+ * How much of the snow traffic keeps off a point of a road sheet, 0..1.
+ * Nothing at all in weather without snow.
+ */
+function roadSnowHold(edgeLine: number): ShaderNode {
+  return Fn(() => {
+    const cover = weatherState.snowCover
+    const heavy = smoothstep(TRACK_COVER_THIN, TRACK_COVER_HEAVY, cover).toVar()
+    // The sheets are mapped by the second set of coordinates: x runs across
+    // the road (0..1 over the sheet), y along it (one repeat of the sheet per unit).
+    const sheet = uv(1)
+    const across = sheet.x.sub(0.5).mul(HALF_CARRIAGEWAY / edgeLine).toVar()
+    const along = sheet.y.mul(SHEET_TILE).toVar()
+    const fromCentre = abs(across).toVar()
+    /** Metres of road under one pixel, across the road and along it. */
+    const pixelAcross = fwidth(across).toVar()
+    const pixelAlong = fwidth(along).toVar()
+
+    // Each side of the road drifts by itself.
+    const side = across.greaterThan(0).select(float(7.3), float(-3.1))
+    const wander = mx_noise_float(vec2(along.div(TRACK_WANDER_METRES), side)).mul(TRACK_WANDER)
+    const ragged = mx_noise_float(vec2(across.div(TRACK_RAGGED_ACROSS), along.div(TRACK_RAGGED_ALONG)))
+      .mul(TRACK_RAGGED)
+      .mul(float(1).sub(smoothstep(...TRACK_RAGGED_PIXEL_ACROSS, pixelAcross)))
+      .mul(float(1).sub(smoothstep(...TRACK_RAGGED_PIXEL_ALONG, pixelAlong)))
+      .toVar()
+    const streak = smoothstep(
+      -0.25,
+      0.55,
+      mx_noise_float(vec2(across.div(TRACK_STREAK_ACROSS), along.div(TRACK_STREAK_ALONG)).add(31.7))
+    ).toVar()
+
+    const fromLane = abs(fromCentre.sub(HALF_CARRIAGEWAY / 2).add(wander)).toVar()
+    const fromTrack = abs(fromLane.sub(WHEEL_OFFSET)).add(ragged)
+    const half = mix(float(TRACK_HALF_THIN), float(TRACK_HALF_HEAVY), heavy).toVar()
+    const track = float(1)
+      .sub(smoothstep(half.sub(TRACK_SLUSH), half.add(TRACK_SLUSH), fromTrack))
+      .mul(float(1).sub(streak.mul(heavy).mul(TRACK_STREAKS)))
+    const packed = float(1)
+      .sub(smoothstep(PACKED_HALF - 0.3, PACKED_HALF + 0.2, fromLane.add(ragged)))
+      .mul(mix(float(PACKED_THIN), float(PACKED_HEAVY), heavy))
+      .mul(float(1).sub(streak.mul(0.5)))
+    const near = max(track, packed)
+
+    const far = float(1)
+      .sub(smoothstep(FAR_EDGE_START, FAR_EDGE_END, fromCentre))
+      .mul(mix(float(FAR_HOLD_THIN), float(FAR_HOLD_HEAVY), heavy))
+    const hold = mix(near, far, smoothstep(TRACK_PIXEL_START, TRACK_PIXEL_END, pixelAcross))
+    return cover.greaterThan(0).select(hold, float(0))
+  })()
+}
+
+/**
+ * Has the road sheets under `root` keep their wheel tracks clear of snow.
+ * Only what the sheets write for the weather's screen pass changes; their own
+ * picture is untouched. Call once, before the model is first drawn. Returns
+ * the number of materials it applies to.
+ */
+export function attachRoadSnowTracks(root: THREE.Object3D): number {
+  const done = new Set<THREE.Material>()
+  root.traverse((object) => {
+    const mesh = object as THREE.Mesh
+    if (!mesh.isMesh || !mesh.geometry?.getAttribute('uv1')) return
+    const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+    for (const material of materials) {
+      if (!material || done.has(material)) continue
+      const sheet = ROAD_SHEETS.find((entry) => entry.material.test(material.name ?? ''))
+      if (!sheet) continue
+      done.add(material)
+      // The renderer carries this over when it turns the loaded material into a node material.
+      ;(material as THREE.Material & { mrtNode?: unknown }).mrtNode = mrt({
+        diffuseColor: vec4(withSnowHold(diffuseColor.rgb, roadSnowHold(sheet.edgeLine)), diffuseColor.a)
+      })
+    }
+  })
+  return done.size
 }

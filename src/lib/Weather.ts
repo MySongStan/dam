@@ -28,7 +28,7 @@ import {
   vec3,
   vec4
 } from 'three/tsl'
-import { createWeatherGround } from './WeatherGround'
+import { createWeatherGround, type GroundLamps } from './WeatherGround'
 import { weatherState } from './WeatherState'
 
 /**
@@ -219,8 +219,17 @@ export interface WeatherHandle {
   readonly amounts: Readonly<WeatherAmounts>
   /** True while the amounts are still moving, or differ from clear weather. */
   readonly active: boolean
-  /** Wet ground and lying snow, over the lit scene. */
-  applySurface: (color: ShaderNode, depth: ShaderNode, diffuse: ShaderNode) => ShaderNode
+  /**
+   * Wet ground and lying snow, over the lit scene. `lamps` are the lamps whose
+   * light the scene already holds (`NightLights.ts`): with them, snow under a
+   * lamp takes the lamp's colour.
+   */
+  applySurface: (
+    color: ShaderNode,
+    depth: ShaderNode,
+    diffuse: ShaderNode,
+    lamps?: GroundLamps
+  ) => ShaderNode
   /** Mist, over the scene with its sky and clouds. */
   applyMist: (color: ShaderNode, depth: ShaderNode) => ShaderNode
   /**
@@ -456,8 +465,8 @@ export function createWeather(options: { reversedDepth: boolean }): WeatherHandl
     get active() {
       return moving || kind !== 'clear'
     },
-    applySurface(color, depth, diffuse) {
-      return ground.apply(color, depth, diffuse)
+    applySurface(color, depth, diffuse, lamps) {
+      return ground.apply(color, depth, diffuse, lamps)
     },
     applyMist(color, depth) {
       return Fn(() => {
