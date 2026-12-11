@@ -2252,10 +2252,36 @@ function setupAtmosphere() {
   scene.environmentIntensity = 1.3
 }
 
+const SHADOW_MAP_SIZE = 4096
+/**
+ * Widest the sun's shadow map gets while it follows the view, as a half-width
+ * in metres. Farther out, one map of every caster is as sharp and never moves.
+ */
+const SHADOW_FOLLOW_MAX_SPAN = 1024
+/** Room kept around the measured casters: the trees standing on them, and a few texels. */
+const SHADOW_CASTER_MARGIN = 60
+/**
+ * Depth of the shadow map past its middle, in metres: beyond the far corner of
+ * the 25 km terrain. Ground past the far plane is not left unshadowed, it is
+ * drawn fully shadowed (the reversed depth test fails there), so no ground the
+ * map covers sideways may lie behind it.
+ */
+const SHADOW_RECEIVER_REACH = 40000
+const shadowSun = new THREE.Vector3()
+const shadowRight = new THREE.Vector3()
+const shadowUp = new THREE.Vector3()
+const shadowCentre = new THREE.Vector3()
+const shadowCorner = new THREE.Vector3()
+const shadowWorldFromECEF = new THREE.Matrix4()
+const shadowMeshBox = new THREE.Box3()
+const shadowCasterBox = new THREE.Box3()
+let shadowCasterSource: THREE.Group | null = null
+let shadowCasterCount = -1
+
 function configureAtmosphereLightShadow() {
   if (!atmosphereLight) return
   const shadow = atmosphereLight.shadow
-  shadow.mapSize.set(4096, 4096)
+  shadow.mapSize.set(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE)
   shadow.normalBias = 2
   shadow.bias = -0.00005
   shadow.radius = 2
@@ -2263,33 +2289,123 @@ function configureAtmosphereLightShadow() {
   if (controls) atmosphereLight.target.position.copy(controls.target)
 }
 
+/** World box of the loaded models that cast shadows; measured again when a model is added. */
+function measureShadowCasters(): THREE.Box3 | null {
+  if (!modelGroup) return null
+  if (shadowCasterSource !== modelGroup || shadowCasterCount !== modelGroup.children.length) {
+    shadowCasterSource = modelGroup
+    shadowCasterCount = modelGroup.children.length
+    shadowCasterBox.makeEmpty()
+    modelGroup.updateMatrixWorld()
+    modelGroup.traverse((obj) => {
+      const mesh = obj as THREE.Mesh
+      if (!(mesh as any).isMesh || !mesh.castShadow) return
+      if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox()
+      shadowCasterBox.union(
+        shadowMeshBox.copy(mesh.geometry.boundingBox!).applyMatrix4(mesh.matrixWorld)
+      )
+    })
+  }
+  return shadowCasterBox.isEmpty() ? null : shadowCasterBox
+}
+
 function updateAtmosphereLightShadow() {
-  if (!atmosphereLight || !camera || !controls) return
+  if (!atmosphereLight || !atmosphereContext || !camera || !controls) return
 
-  const rawSpan = THREE.MathUtils.clamp(
-    camera.position.distanceTo(controls.target) * 1.2,
-    500,
-    12000
-  )
-  const span = Math.min(16384, Math.pow(2, Math.ceil(Math.log2(rawSpan))))
-  const texel = (span * 2) / 4096
-  const target = controls.target
+  // The shadow camera's own axes: it looks down the sun's rays with world +Y up.
+  shadowSun
+    .copy(atmosphereContext.sunDirectionECEF.value as THREE.Vector3)
+    .transformDirection(
+      shadowWorldFromECEF.copy(atmosphereContext.matrixWorldToECEF.value as THREE.Matrix4).invert()
+    )
+  shadowRight.set(0, 1, 0).cross(shadowSun)
+  if (shadowRight.lengthSq() < 1e-8) shadowRight.set(1, 0, 0)
+  shadowRight.normalize()
+  shadowUp.crossVectors(shadowSun, shadowRight)
 
-  atmosphereLight.distance = span * 2
-  atmosphereLight.target.position.set(
-    Math.round(target.x / texel) * texel,
-    Math.round(target.y / texel) * texel,
-    Math.round(target.z / texel) * texel
+  // The casters' extent across the rays (x, y) and along them (z, toward the sun).
+  const casters = measureShadowCasters()
+  let minX = Infinity
+  let maxX = -Infinity
+  let minY = Infinity
+  let maxY = -Infinity
+  let minZ = Infinity
+  let maxZ = -Infinity
+  if (casters) {
+    for (let i = 0; i < 8; i += 1) {
+      shadowCorner.set(
+        i & 1 ? casters.max.x : casters.min.x,
+        i & 2 ? casters.max.y : casters.min.y,
+        i & 4 ? casters.max.z : casters.min.z
+      )
+      const x = shadowCorner.dot(shadowRight)
+      const y = shadowCorner.dot(shadowUp)
+      const z = shadowCorner.dot(shadowSun)
+      minX = Math.min(minX, x)
+      maxX = Math.max(maxX, x)
+      minY = Math.min(minY, y)
+      maxY = Math.max(maxY, y)
+      minZ = Math.min(minZ, z)
+      maxZ = Math.max(maxZ, z)
+    }
+  }
+
+  const followSpan = Math.min(
+    16384,
+    Math.pow(
+      2,
+      Math.ceil(
+        Math.log2(
+          THREE.MathUtils.clamp(camera.position.distanceTo(controls.target) * 1.2, 500, 12000)
+        )
+      )
+    )
   )
+  let halfWidth = followSpan
+  let halfHeight = followSpan
+  if (casters && followSpan > SHADOW_FOLLOW_MAX_SPAN) {
+    // From here out the map holds every caster and stays where it is: nothing
+    // outside it can be in shadow, and the camera no longer moves or rescales it.
+    halfWidth = (maxX - minX) / 2 + SHADOW_CASTER_MARGIN
+    halfHeight = (maxY - minY) / 2 + SHADOW_CASTER_MARGIN
+    shadowCentre
+      .set(0, 0, 0)
+      .addScaledVector(shadowRight, (minX + maxX) / 2)
+      .addScaledVector(shadowUp, (minY + maxY) / 2)
+      .addScaledVector(shadowSun, (minZ + maxZ) / 2)
+  } else {
+    // Close in the map follows the orbit target, in whole texels along its own
+    // axes, so the shadow edges do not crawl as the target moves.
+    const texel = (followSpan * 2) / SHADOW_MAP_SIZE
+    const x = controls.target.dot(shadowRight)
+    const y = controls.target.dot(shadowUp)
+    shadowCentre
+      .copy(controls.target)
+      .addScaledVector(shadowRight, Math.round(x / texel) * texel - x)
+      .addScaledVector(shadowUp, Math.round(y / texel) * texel - y)
+  }
+  const span = Math.max(halfWidth, halfHeight)
+
+  // The light stands up-sun of every caster: one in front of the near plane
+  // would be clipped away and its shadow would vanish.
+  const distance = Math.max(
+    span * 2,
+    casters ? maxZ - shadowCentre.dot(shadowSun) + SHADOW_CASTER_MARGIN : 0
+  )
+  atmosphereLight.distance = distance
+  atmosphereLight.target.position.copy(shadowCentre)
   atmosphereLight.target.updateMatrixWorld()
 
   const shadow = atmosphereLight.shadow
-  shadow.camera.left = -span
-  shadow.camera.right = span
-  shadow.camera.top = span
-  shadow.camera.bottom = -span
+  shadow.camera.left = -halfWidth
+  shadow.camera.right = halfWidth
+  shadow.camera.top = halfHeight
+  shadow.camera.bottom = -halfHeight
   shadow.camera.near = 0.5
-  shadow.camera.far = span * 4
+  shadow.camera.far = distance + SHADOW_RECEIVER_REACH
+  // The depth bias is a share of the depth range: keep it the same in metres
+  // (0.1 m for a 512 m map) however deep the range is.
+  shadow.bias = -(span * 0.0002) / (shadow.camera.far - shadow.camera.near)
   shadow.normalBias = Math.max(span * 0.0005, 1)
   shadow.camera.updateProjectionMatrix()
 }
@@ -3624,10 +3740,10 @@ async function initScene() {
       reversedDepthBuffer: depthMode === 'reversed'
     })
     await renderer.init() // WebGPU 必须先异步初始化后才能渲染
+    // The component can be taken down while the renderer starts up; `renderer` is gone then.
+    if (disposed) return
     // Dev-only ?hdUpload=direct: upload on first draw as before, to compare the stall.
     if (devQuery?.get('hdUpload') !== 'direct') hdTextureUploader = createPacedTextureUploader(renderer)
-
-    if (disposed) return
 
     standardPipeline = renderer.drawingPipeline
     allowMeshletsWithLogarithmicDepth()
