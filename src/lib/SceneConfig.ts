@@ -16,6 +16,10 @@ export interface SceneConfig {
     preset?: SceneCameraViewConfig
     /** Seconds for the post-load fly-to-preset animation. */
     flightDuration?: number
+    /** Keep the camera above the terrain, the dam and the buildings. */
+    collision?: boolean
+    /** Metres the camera is kept above the ground. */
+    collisionClearance?: number
   }
   atmosphere?: {
     timeOfDay?: number
@@ -75,6 +79,8 @@ export interface SceneConfig {
     levelRise?: number
     /** Speed of the rising-water animation, metres per second. */
     levelRiseSpeed?: number
+    /** Paint the raised pool by depth class. */
+    showDepth?: boolean
   }
   dxTerrain?: {
     strength?: number

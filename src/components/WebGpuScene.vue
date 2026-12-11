@@ -18,8 +18,14 @@ import BloomNode, { bloom } from 'three/addons/tsl/display/BloomNode.js'
 import { add, cameraPosition, color, context, Fn, materialColor, mrt, output, pass, renderOutput, vec4 } from 'three/tsl'
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js'
 import * as TSL from 'three/tsl'
-import { createReservoirWater, type ReservoirPoolInfo, type ReservoirWaterHandle } from '../lib/ReservoirWater'
-import { bakeFloodField } from '../lib/ReservoirFlood'
+import {
+  FLOOD_DEPTH_CLASSES,
+  createReservoirWater,
+  type ReservoirPoolInfo,
+  type ReservoirWaterHandle
+} from '../lib/ReservoirWater'
+import { bakeFloodField, floodSurfaceAt } from '../lib/ReservoirFlood'
+import { createTerrainCollision, type TerrainCollisionHandle } from '../lib/TerrainCollision'
 import { SunGlareNode } from '../lib/SunGlareNode'
 import { createBacklightVeil, type BacklightVeilHandle } from '../lib/BacklightVeil'
 import { createCloudMirror, type CloudMirrorHandle } from '../lib/CloudMirror'
@@ -133,6 +139,8 @@ const towerPlaying = ref(false)
 const waterRiseShown = ref(0)
 const waterRiseMax = ref(0)
 const waterRising = ref(false)
+/** Whether the raised pool is painted by depth class. */
+const waterDepthShown = ref(true)
 
 const statsFps = ref('0')
 const statsFrameMs = ref('0.0')
@@ -777,8 +785,14 @@ const waterLevel = { rise: 0, speed: 3 }
 /** Level the rising animation is heading for, or null while it is idle. */
 let waterRiseGoal: number | null = null
 
+function setWaterDepthShown(value: boolean) {
+  waterDepthShown.value = value
+  if (reservoirWater) reservoirWater.showDepth = value
+}
+
 function applyWaterRise() {
   if (reservoirWater) {
+    reservoirWater.showDepth = waterDepthShown.value
     reservoirWater.levelRise = waterLevel.rise
     waterRiseMax.value = reservoirWater.maxLevelRise
     // Before the dam is known the water cannot rise; keep what was asked for.
@@ -790,6 +804,78 @@ function applyWaterRise() {
 
 /** What the flood field needs, once the dam and the water have found each other. */
 let reservoirPool: ReservoirPoolInfo | null = null
+
+/** Keeps the camera out of the ground; null until the ground has been read. */
+let terrainCollision: TerrainCollisionHandle | null = null
+const cameraCollision = { enabled: true, clearance: 3 }
+/** Near plane the current view asks for; lowered while the camera is close to the ground. */
+let clipNear = 10
+
+function applyCameraCollision() {
+  if (!terrainCollision) return
+  terrainCollision.enabled = cameraCollision.enabled
+  terrainCollision.clearance = cameraCollision.clearance
+}
+
+/**
+ * Reads the ground into height fields for the camera to ride on. Needs every
+ * ground model in place and the reservoir at its own level (a raised pool is
+ * added separately), so it runs once the models are loaded, before the flood
+ * field lets the level rise.
+ */
+async function prepareTerrainCollision() {
+  if (!renderer || !scene || !modelGroup) return
+  const box = new THREE.Box3().setFromObject(modelGroup)
+  if (box.isEmpty()) return
+  const whole = new THREE.Box2(
+    new THREE.Vector2(box.min.x, box.min.z),
+    new THREE.Vector2(box.max.x, box.max.z)
+  )
+  // Fine around the dam and its buildings, medium over the reservoir, coarse
+  // over the rest of the terrain.
+  const regions: Array<{ bounds: THREE.Box2; cell: number }> = []
+  if (damBox) {
+    const around = new THREE.Box2(
+      new THREE.Vector2(damBox.min.x, damBox.min.z),
+      new THREE.Vector2(damBox.max.x, damBox.max.z)
+    )
+    regions.push({ bounds: around.expandByScalar(1500).intersect(whole), cell: 3 })
+  }
+  if (reservoirPool) regions.push({ bounds: reservoirPool.bounds.clone().intersect(whole), cell: 6 })
+  regions.push({ bounds: whole, cell: 16 })
+  const handle = await createTerrainCollision({
+    renderer,
+    scene,
+    ground: modelGroup,
+    exclude: [],
+    regions
+  })
+  if (disposed) return
+  if (!handle) {
+    console.warn('地形高程读取失败，相机碰撞不可用。')
+    return
+  }
+  handle.extraSurface = floodSurfaceAt
+  terrainCollision = handle
+  applyCameraCollision()
+}
+
+/** Holds the camera above the ground and fits the near plane to how close it is. */
+function keepCameraAboveGround() {
+  if (!camera || !controls || !terrainCollision) return
+  // Scripted flights know where they are going.
+  if (!cameraFlight && !introFlying.value && terrainCollision.clamp(camera.position)) {
+    camera.lookAt(controls.target)
+  }
+  // The view's own near plane suits its distance to the target; skimming the
+  // ground it would cut the ground away in front of the camera.
+  const above = terrainCollision.heightAbove(camera.position)
+  const near = Math.max(Math.min(clipNear, above * 0.4), 0.3)
+  if (Math.abs(near - camera.near) > camera.near * 0.05) {
+    camera.near = near
+    camera.updateProjectionMatrix()
+  }
+}
 
 function bindDamToWater() {
   if (!damBox || !reservoirWater) return
@@ -1008,7 +1094,9 @@ function buildCurrentSceneConfig(): SceneConfig {
         position: vec3ToTuple(PRESET_VIEW.position),
         target: vec3ToTuple(PRESET_VIEW.target)
       },
-      flightDuration: presetFlightDuration
+      flightDuration: presetFlightDuration,
+      collision: cameraCollision.enabled,
+      collisionClearance: cameraCollision.clearance
     },
     atmosphere: {
       timeOfDay: atmosphereTimeOfDay,
@@ -1068,7 +1156,8 @@ function buildCurrentSceneConfig(): SceneConfig {
           rippleScale: Number(water.params.rippleScale.value),
           clarity: Number(water.params.clarity.value),
           levelRise: Number(waterLevel.rise.toFixed(2)),
-          levelRiseSpeed: waterLevel.speed
+          levelRiseSpeed: waterLevel.speed,
+          showDepth: waterDepthShown.value
         }
       : undefined,
     dxTerrain: dx
@@ -1097,6 +1186,11 @@ function applyCameraConfigFromScene(cfg: SceneConfig) {
   if (typeof cfg.camera?.flightDuration === 'number' && cfg.camera.flightDuration > 0) {
     presetFlightDuration = cfg.camera.flightDuration
   }
+  if (typeof cfg.camera?.collision === 'boolean') cameraCollision.enabled = cfg.camera.collision
+  if (typeof cfg.camera?.collisionClearance === 'number' && cfg.camera.collisionClearance > 0) {
+    cameraCollision.clearance = cfg.camera.collisionClearance
+  }
+  applyCameraCollision()
   syncCapturedViewInfoFromPreset()
 }
 
@@ -1191,6 +1285,7 @@ function applySceneConfig(cfg: SceneConfig) {
     }
     if (typeof w.clarity === 'number') reservoirWater.params.clarity.value = w.clarity
     if (typeof w.levelRiseSpeed === 'number' && w.levelRiseSpeed > 0) waterLevel.speed = w.levelRiseSpeed
+    if (typeof w.showDepth === 'boolean') setWaterDepthShown(w.showDepth)
     if (typeof w.levelRise === 'number' && waterRiseGoal === null) {
       waterLevel.rise = Math.max(w.levelRise, 0)
       applyWaterRise()
@@ -1293,6 +1388,7 @@ function updateCameraClip() {
   if (!camera || !controls) return
   const distance = Math.max(camera.position.distanceTo(controls.target), 1)
   camera.near = Math.max(distance / 1000, 0.1)
+  clipNear = camera.near
   camera.far = Math.max(distance * 20, 100000)
   camera.updateProjectionMatrix()
   controls.maxDistance = camera.far * 0.8
@@ -2501,6 +2597,11 @@ function setupDebugPanel() {
         applyWaterRise()
       })
     waterFolder.add(waterLevel, 'speed', 0.2, 20, 0.1).name('上涨速度（米/秒）')
+    waterFolder
+      .add(waterDepthShown, 'value')
+      .name('淹没区按水深分级')
+      .listen()
+      .onChange((value: boolean) => setWaterDepthShown(value))
     waterFolder.add({ play: playWaterRise }, 'play').name('播放水位上涨')
     waterFolder.add({ pause: pauseWaterRise }, 'pause').name('暂停上涨')
     waterFolder.add({ reset: resetWaterRise }, 'reset').name('水位复位')
@@ -2640,6 +2741,14 @@ function setupDebugPanel() {
       pickEnabled.value = value
       if (!value) clearPickedInfo()
     })
+  toolsFolder
+    .add(cameraCollision, 'enabled')
+    .name('相机地形碰撞')
+    .onChange(() => applyCameraCollision())
+  toolsFolder
+    .add(cameraCollision, 'clearance', 1, 50, 0.5)
+    .name('相机离地高度（米）')
+    .onChange(() => applyCameraCollision())
   toolsFolder
     .add({ captureView: () => captureCurrentViewAsPreset() }, 'captureView')
     .name('获取当前视角')
@@ -2976,6 +3085,7 @@ async function loadAllModels() {
     orthoDrape?.dispose()
     orthoDrape = null
     // Before the trees are placed: only the ground is in the scene.
+    await prepareTerrainCollision()
     await prepareReservoirFlood()
     loadingStage.value = '布置植被…'
     loadingProgress.value = 0.84
@@ -3195,6 +3305,7 @@ async function initScene() {
         get trees() { return treeScatter },
         get cloud() { return volumeCloud },
         get water() { return reservoirWater },
+        get collision() { return terrainCollision },
         THREE,
         TSL,
         LEAF_SHEEN,
@@ -3243,6 +3354,7 @@ async function initScene() {
           frameLastTime = now
           // Keep flight ticking even if a later render pass throws.
           updateCameraFlight(dt)
+          keepCameraAboveGround()
           promoteHiResIfNeeded()
           if (reservoirWater) reservoirWater.update(dt)
           updateWaterRise(dt)
@@ -3335,6 +3447,7 @@ onBeforeUnmount(() => {
     reservoirWater = null
     damBox = null
     reservoirPool = null
+    terrainCollision = null
     waterRiseGoal = null
   }
   if (cloudMirror) {
@@ -3541,7 +3654,22 @@ onBeforeUnmount(() => {
           <button type="button" :disabled="!waterRising" @click="pauseWaterRise">暂停</button>
           <button type="button" @click="resetWaterRise">复位</button>
         </div>
+        <div class="tower-actions">
+          <button type="button" @click="setWaterDepthShown(!waterDepthShown)">
+            水深分级：{{ waterDepthShown ? '开' : '关' }}
+          </button>
+        </div>
       </template>
+    </div>
+    <div
+      v-if="!loading && !errorMessage && !sceneLoading && !introFlying && waterDepthShown && waterRiseShown > 0"
+      class="depth-legend"
+    >
+      <div class="pick-title">淹没水深</div>
+      <div v-for="item in FLOOD_DEPTH_CLASSES" :key="item.label" class="depth-row">
+        <span class="depth-swatch" :style="{ background: item.color }"></span>
+        <span>{{ item.label }}</span>
+      </div>
     </div>
     <div v-if="showDebugUi && !loading && !errorMessage && !sceneLoading && !introFlying && pickedModelName" class="pick-panel">
       <div class="pick-title">已拾取</div>
@@ -3874,6 +4002,32 @@ onBeforeUnmount(() => {
   line-height: 1.5;
   pointer-events: none;
   z-index: 5;
+}
+
+.depth-legend {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(17, 19, 24, 0.78);
+  color: #f5f7fa;
+  font-size: 13px;
+  line-height: 1.5;
+  z-index: 6;
+}
+
+.depth-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.depth-swatch {
+  width: 22px;
+  height: 12px;
+  border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
 }
 
 .pick-title {

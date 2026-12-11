@@ -27,7 +27,9 @@
         359.2904295595707
       ]
     },
-    "flightDuration": 4.8
+    "flightDuration": 4.8,
+    "collision": true,
+    "collisionClearance": 3
   },
   "atmosphere": {
     "timeOfDay": 17,
@@ -75,7 +77,8 @@
     "rippleScale": 1,
     "clarity": 1.5,
     "levelRise": 0,
-    "levelRiseSpeed": 3
+    "levelRiseSpeed": 3,
+    "showDepth": true
   },
   "dxTerrain": {
     "strength": 1,

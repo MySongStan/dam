@@ -1,5 +1,6 @@
 import * as THREE from 'three/webgpu'
-import { float, positionWorld, smoothstep, texture, uniform, vec2, vec4 } from 'three/tsl'
+import { max, positionWorld, smoothstep, texture, uniform, vec2 } from 'three/tsl'
+import { bakeGroundHeights } from './GroundHeightBake'
 
 /**
  * Where the reservoir is when its level rises.
@@ -31,8 +32,9 @@ const NEVER = 1000
 const REACH_MARGIN = 3
 
 function singleValueTexture(value: number): THREE.DataTexture {
-  const data = new Uint16Array([THREE.DataUtils.toHalfFloat(value)])
-  const map = new THREE.DataTexture(data, 1, 1, THREE.RedFormat, THREE.HalfFloatType)
+  const half = THREE.DataUtils.toHalfFloat(value)
+  const data = new Uint16Array([half, half])
+  const map = new THREE.DataTexture(data, 1, 1, THREE.RGFormat, THREE.HalfFloatType)
   map.needsUpdate = true
   return map
 }
@@ -68,6 +70,42 @@ export function floodReach(position: ShaderNode = positionWorld): ShaderNode {
 /** Shader node: 1 where `position` (world space) is under the pool's surface. */
 export function floodSubmerged(position: ShaderNode = positionWorld): ShaderNode {
   return floodReach(position).mul(smoothstep(poolLevel, poolLevel.sub(0.5), position.y))
+}
+
+/**
+ * Shader node: metres of water over the bed under `position` (world space)
+ * with the pool at its current level; 0 where the bed is above the pool.
+ * The bed is read from the coarse field, so on a steep bank it is good to a
+ * few metres only.
+ */
+export function floodDepth(position: ShaderNode = positionWorld): ShaderNode {
+  const uv = vec2(position.x, position.z).sub(fieldMin).div(fieldSize)
+  return max(poolLevel.sub(fieldBase).sub(fieldMap.sample(uv).g), 0)
+}
+
+/** The spill levels as baked, for questions asked outside a shader. */
+let spillField: {
+  data: Float32Array
+  minX: number
+  minZ: number
+  cell: number
+  width: number
+  height: number
+  base: number
+} | null = null
+
+/**
+ * World height of the pool's surface over (x, z), or -Infinity where the pool,
+ * at its current level, does not reach.
+ */
+export function floodSurfaceAt(x: number, z: number): number {
+  const level = Number(poolLevel.value)
+  if (!spillField || level < -1e6) return -Infinity
+  const { data, minX, minZ, cell, width, height, base } = spillField
+  const ix = Math.floor((x - minX) / cell)
+  const iz = Math.floor((z - minZ) / cell)
+  if (ix < 0 || iz < 0 || ix >= width || iz >= height) return -Infinity
+  return data[iz * width + ix] <= level - base ? level : -Infinity
 }
 
 export interface FloodFieldOptions {
@@ -153,83 +191,22 @@ export async function bakeFloodField(options: FloodFieldOptions): Promise<boolea
   const minX = bounds.min.x
   const minZ = bounds.min.y
 
-  // --- Height of the ground, drawn from straight above ---------------------
-  const target = new THREE.RenderTarget(width, height, { type: THREE.FloatType, depthBuffer: true })
-  target.texture.minFilter = THREE.NearestFilter
-  target.texture.magFilter = THREE.NearestFilter
-  const camera = new THREE.OrthographicCamera(-sizeX / 2, sizeX / 2, sizeZ / 2, -sizeZ / 2, 1, 60000)
-  camera.position.set(minX + sizeX / 2, 30000, minZ + sizeZ / 2)
-  camera.up.set(0, 0, -1)
-  camera.lookAt(minX + sizeX / 2, 0, minZ + sizeZ / 2)
-  camera.updateMatrixWorld()
-
-  // Each pixel carries its own world position, so nothing here depends on
-  // which way up the target is read back.
-  const material = new THREE.NodeMaterial()
-  material.name = 'ReservoirFlood.height'
-  material.fragmentNode = vec4(positionWorld.y.sub(float(base)), positionWorld.x, positionWorld.z, 1)
-  material.blending = THREE.NoBlending
-  material.side = THREE.DoubleSide
-  material.fog = false
-  material.lights = false
-
-  // Only `ground` is drawn: its ancestors stay, their other children go.
-  const keep = new Set<THREE.Object3D>()
-  for (let node: THREE.Object3D | null = ground; node; node = node.parent) keep.add(node)
-  const hidden: THREE.Object3D[] = []
-  const hide = (object: THREE.Object3D) => {
-    if (!object.visible) return
-    object.visible = false
-    hidden.push(object)
-  }
-  for (const node of keep) {
-    if (node === ground) continue
-    for (const child of node.children) {
-      if (!keep.has(child) && !(child as THREE.Light).isLight) hide(child)
-    }
-  }
-  for (const object of options.exclude) hide(object)
-
-  const savedOverride = scene.overrideMaterial
-  const savedBackground = scene.background
-  const savedBackgroundNode = scene.backgroundNode
-  const state = THREE.RendererUtils.resetRendererState(
+  // --- Height of the ground above `base`; where there is none, a wall -------
+  const heights = await bakeGroundHeights({
     renderer,
-    undefined as unknown as Parameters<typeof THREE.RendererUtils.resetRendererState>[1]
-  )
-  let pixels: Float32Array | null = null
-  try {
-    scene.overrideMaterial = material
-    scene.background = null
-    scene.backgroundNode = null
-    // Alpha 0 marks pixels nothing was drawn to.
-    renderer.setClearColor(0x000000, 0)
-    renderer.setRenderTarget(target)
-    renderer.render(scene, camera)
-  } finally {
-    scene.overrideMaterial = savedOverride
-    scene.background = savedBackground
-    scene.backgroundNode = savedBackgroundNode
-    for (const object of hidden) object.visible = true
-    THREE.RendererUtils.restoreRendererState(renderer, state)
-  }
-  try {
-    const read = await renderer.readRenderTargetPixelsAsync(target, 0, 0, width, height)
-    if (read instanceof Float32Array) pixels = read
-  } catch (error) {
-    console.warn('库区淹没范围：读取地形高程失败', error)
-  }
-  target.dispose()
-  material.dispose()
-  if (!pixels || pixels.length < width * height * 4) return false
-
-  const ground_ = new Float32Array(width * height).fill(Infinity)
-  for (let i = 0; i < width * height; i++) {
-    if (pixels[i * 4 + 3] < 0.5) continue
-    const ix = Math.floor((pixels[i * 4 + 1] - minX) / cell)
-    const iz = Math.floor((pixels[i * 4 + 2] - minZ) / cell)
-    if (ix < 0 || iz < 0 || ix >= width || iz >= height) continue
-    ground_[iz * width + ix] = pixels[i * 4]
+    scene,
+    ground,
+    exclude: options.exclude,
+    minX,
+    minZ,
+    cell,
+    width,
+    height
+  })
+  if (!heights) return false
+  const ground_ = new Float32Array(width * height)
+  for (let i = 0; i < ground_.length; i++) {
+    ground_[i] = heights[i] === -Infinity ? Infinity : heights[i] - base
   }
 
   // --- Spill level: lowest pool level at which water at the dam gets here ---
@@ -267,8 +244,38 @@ export async function bakeFloodField(options: FloodFieldOptions): Promise<boolea
     }
   }
 
-  // One cell wider, so the coarse field never cuts the pool short of a bank.
-  const data = new Uint16Array(width * height)
+  // The bed under the pool, for its depth. Ground the pool never covers (the
+  // dam, the banks above the highest level) would, read between cells, pull
+  // the bed up toward itself and squeeze every depth into the last cell before
+  // a wall. So such ground takes the bed of the lowest covered cell next to it.
+  const covered = (index: number) => spill[index] <= maxRise + REACH_MARGIN
+  let bed = new Float32Array(width * height)
+  for (let i = 0; i < bed.length; i++) bed[i] = covered(i) ? ground_[i] : NEVER
+  for (let pass = 0; pass < 2; pass++) {
+    const next = bed.slice()
+    for (let iz = 0; iz < height; iz++) {
+      for (let ix = 0; ix < width; ix++) {
+        const index = iz * width + ix
+        if (bed[index] < NEVER) continue
+        let lowest = NEVER
+        for (let dz = -1; dz <= 1; dz++) {
+          const nz = iz + dz
+          if (nz < 0 || nz >= height) continue
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = ix + dx
+            if (nx < 0 || nx >= width) continue
+            lowest = Math.min(lowest, bed[nz * width + nx])
+          }
+        }
+        next[index] = lowest
+      }
+    }
+    bed = next
+  }
+
+  // Red: the spill level, one cell wider so the coarse field never cuts the
+  // pool short of a bank. Green: the bed.
+  const data = new Uint16Array(width * height * 2)
   for (let iz = 0; iz < height; iz++) {
     for (let ix = 0; ix < width; ix++) {
       let lowest = NEVER
@@ -281,11 +288,16 @@ export async function bakeFloodField(options: FloodFieldOptions): Promise<boolea
           lowest = Math.min(lowest, spill[nz * width + nx])
         }
       }
-      data[iz * width + ix] = THREE.DataUtils.toHalfFloat(lowest)
+      const index = iz * width + ix
+      data[index * 2] = THREE.DataUtils.toHalfFloat(lowest)
+      data[index * 2 + 1] = THREE.DataUtils.toHalfFloat(
+        THREE.MathUtils.clamp(bed[index], -NEVER, NEVER)
+      )
     }
   }
+  spillField = { data: spill, minX, minZ, cell, width, height, base }
 
-  const map = new THREE.DataTexture(data, width, height, THREE.RedFormat, THREE.HalfFloatType)
+  const map = new THREE.DataTexture(data, width, height, THREE.RGFormat, THREE.HalfFloatType)
   map.minFilter = THREE.LinearFilter
   map.magFilter = THREE.LinearFilter
   map.wrapS = THREE.ClampToEdgeWrapping

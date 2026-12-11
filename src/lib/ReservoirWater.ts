@@ -17,6 +17,7 @@ import {
   exp,
   float,
   fract,
+  fwidth,
   length,
   materialEnvIntensity,
   max,
@@ -25,6 +26,7 @@ import {
   modelWorldMatrix,
   mx_noise_float,
   normalView,
+  output,
   normalize,
   logarithmicDepthToViewZ,
   perspectiveDepthToViewZ,
@@ -47,7 +49,7 @@ import {
   viewportSharedTexture
 } from 'three/tsl'
 import { MeshBVH, acceleratedRaycast } from 'three-mesh-bvh'
-import { floodLevel, floodReach, setFloodLevel } from './ReservoirFlood'
+import { floodDepth, floodLevel, floodReach, setFloodLevel } from './ReservoirFlood'
 
 /**
  * Water for the river and reservoir.
@@ -96,6 +98,25 @@ export interface ReservoirWaterParams {
   clarity: ReturnType<typeof uniform>
 }
 
+/**
+ * Depth classes of the raised pool, shallowest first: each runs from the limit
+ * of the one before it (0 for the first) up to its own `limit` in metres.
+ */
+export const FLOOD_DEPTH_CLASSES: ReadonlyArray<{ limit: number; color: string; label: string }> = [
+  { limit: 5, color: '#c9f0ff', label: '0 – 5 m' },
+  { limit: 10, color: '#74cdf7', label: '5 – 10 m' },
+  { limit: 20, color: '#2f93e6', label: '10 – 20 m' },
+  { limit: 40, color: '#2456c4', label: '20 – 40 m' },
+  { limit: Infinity, color: '#2b1f86', label: '40 m 以上' }
+]
+/** How much of the lit water (ripples, reflection) is left under the depth colours. */
+const DEPTH_COLOR_COVER = 0.82
+/**
+ * The depth colours are fixed colours, not lit surfaces: this brings them from
+ * the swatch to what the scene's exposure turns back into about that swatch.
+ */
+const DEPTH_COLOR_SCALE = 0.2
+
 export interface ReservoirPoolInfo {
   /** World height of the river surface at the dam, where the pool starts. */
   base: number
@@ -124,6 +145,11 @@ export interface ReservoirWaterHandle {
   speedByWidth: boolean
   /** When on, a narrower section is a lighter colour. Off keeps the water colour. */
   colorByWidth: boolean
+  /**
+   * When on, the raised pool is painted by how deep the water stands over the
+   * ground, in the classes of `FLOOD_DEPTH_CLASSES`. The river is unchanged.
+   */
+  showDepth: boolean
   /**
    * Whether the stream-coordinate UV debug overlay is drawn. The rebuilt water
    * has no artist UV; ripples use `stream` in metres (across, along).
@@ -619,6 +645,8 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
 
   // 1 on the level pool behind the dam (see `setDam`), 0 on the strips.
   const onPool: ShaderNode = attribute('pool', 'float')
+  /** 1 paints the pool by depth class. */
+  const depthTint = uniform(0)
 
   // Same discharge through the strip: a narrower section runs faster.
   // The ramp ends are filled from the mesh once the strips are built, far
@@ -717,6 +745,30 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     // The pool sheet is far larger than the reservoir: the terrain rising
     // through it is its shore.
     return smoothstep(0, SHORE_FADE_DEPTH, verticalDepth()).mul(mix(strip, reach, onPool))
+  })()
+
+  // Depth classes of the raised pool, laid over the finished water so that
+  // neither the reflection nor the bed showing through the shallows hides them.
+  material.outputNode = Fn(() => {
+    const depth = floodDepth(positionWorld).toVar()
+    const edge = max(fwidth(depth), 0.05)
+    const swatch = (hex: string) => {
+      const linear = new THREE.Color(hex)
+      return vec3(linear.r, linear.g, linear.b)
+    }
+    const classColor = swatch(FLOOD_DEPTH_CLASSES[0].color).toVar()
+    for (let i = 1; i < FLOOD_DEPTH_CLASSES.length; i++) {
+      const from = FLOOD_DEPTH_CLASSES[i - 1].limit
+      classColor.assign(
+        mix(
+          classColor,
+          swatch(FLOOD_DEPTH_CLASSES[i].color),
+          smoothstep(float(from).sub(edge), float(from).add(edge), depth)
+        )
+      )
+    }
+    const cover = depthTint.mul(onPool).mul(floodReach(positionWorld)).mul(DEPTH_COLOR_COVER)
+    return vec4(mix(output.rgb, classColor.mul(DEPTH_COLOR_SCALE), cover), output.a)
   })()
 
   // Follows the mirrored line of sight across the screen until it goes behind
@@ -1097,6 +1149,12 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
     },
     set colorByWidth(value: boolean) {
       colorByWidth.value = value ? 1 : 0
+    },
+    get showDepth() {
+      return Number(depthTint.value) > 0.5
+    },
+    set showDepth(value: boolean) {
+      depthTint.value = value ? 1 : 0
     },
     get showFlow() {
       return flowMeshes[0]?.visible ?? false
