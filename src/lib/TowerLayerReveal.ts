@@ -39,6 +39,8 @@ export interface TowerLayerHandle {
   /** Hide every layer, then add them back one floor at a time. */
   play: () => void
   update: (deltaSeconds: number) => void
+  /** The space the tower's layers take up, in world coordinates (hidden layers included). */
+  bounds: () => THREE.Box3
   dispose: () => void
 }
 
@@ -103,6 +105,18 @@ export function attachTowerLayerReveal(root: THREE.Object3D): TowerLayerHandle |
     },
     get playing() {
       return playing
+    },
+    bounds() {
+      const box = new THREE.Box3()
+      const part = new THREE.Box3()
+      for (const layer of layers) {
+        const geometry = (layer.object as THREE.Mesh).geometry
+        if (!geometry) continue
+        if (!geometry.boundingBox) geometry.computeBoundingBox()
+        layer.object.updateWorldMatrix(true, false)
+        box.union(part.copy(geometry.boundingBox!).applyMatrix4(layer.object.matrixWorld))
+      }
+      return box
     },
     show(count: number) {
       playing = false

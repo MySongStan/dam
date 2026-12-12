@@ -1,7 +1,9 @@
 <script setup lang="ts">
 // First, before the atmosphere library loads: see the file.
 import '../lib/IdleCallbackDeadline'
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, reactive, ref, watchEffect } from 'vue'
+import SceneHud from '../ui/SceneHud.vue'
+import type { SceneUi, SceneUiState, UiViewId } from '../ui/SceneUi'
 import * as THREE from 'three/webgpu'
 import { ACESFilmicToneMapping } from 'three/webgpu'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
@@ -167,8 +169,8 @@ const loading = ref(true)
 const sceneLoading = ref(true)
 /** True while the pierce-in camera flight is running (hides HUD). */
 const introFlying = ref(false)
-/** Debug chrome: parameter GUI, stats, status, tower controls, and the pick readout. */
-const showDebugUi = ref(!debugHiddenByUrl())
+/** Debug chrome: parameter GUI, stats, status and the pick readout. Off unless `?debug=1`; H toggles it. */
+const showDebugUi = ref(debugShownByUrl())
 const loadingProgress = ref(0)
 const loadingStage = ref('正在唤醒场景…')
 const progressText = ref('正在准备加载模型…')
@@ -199,8 +201,7 @@ const nightMode = ref(false)
 const spillwayOpen = ref(false)
 /** Gate opening asked for, percent. */
 const spillwayOpeningPct = ref(0)
-/** Flood routing panel. */
-const routingOpen = ref(false)
+/** Flood routing. */
 const routingPresetId = ref('design')
 const routingMode = ref<DispatchMode>('auto')
 /** Where the routing starts: the flood-limit level, or wherever the pool stands. */
@@ -210,8 +211,6 @@ const routingSpeed = ref(2)
 const routingRunning = ref(false)
 const routingCanvas = ref<HTMLCanvasElement | null>(null)
 const ROUTING_SPEEDS = [0.5, 1, 2, 4, 8]
-/** Downstream flood panel. */
-const downstreamOpen = ref(false)
 /** Whether the flood below the dam is drawn. */
 const downstreamShown = ref(false)
 /** Where the downstream discharge comes from: the spillway as it runs, or a figure set by hand. */
@@ -640,6 +639,7 @@ function updateStats(now: number) {
 
   if (now - statsLastPublish < 250) return
 
+  syncUiState()
   const avgMs = statsAccumMs / Math.max(statsFrames, 1)
   const fps = 1000 / avgMs
   statsFps.value = fps.toFixed(0)
@@ -2371,11 +2371,6 @@ function resetRouting() {
   drawRouting()
 }
 
-function toggleRoutingPanel() {
-  routingOpen.value = !routingOpen.value
-  if (routingOpen.value) void nextTick(drawRouting)
-}
-
 /** Puts the scene's water at `level`, as far as the pool sheet goes. */
 function showRoutingLevel(level: number) {
   if (!reservoirPool) return
@@ -2446,7 +2441,7 @@ function updateRouting(dt: number) {
     shownLimit: reservoirPool ? reservoirPool.base + reservoirPool.maxRise : Infinity,
     checkLevel: gaugeLevelOf('check') ?? Infinity
   }
-  if (routingOpen.value) drawRouting()
+  drawRouting()
 }
 
 /** The river strip below the dam: the longest one that starts near the dam, below the pool. */
@@ -2530,11 +2525,6 @@ function setDownstreamDepth(value: boolean) {
   if (downstreamFlood) downstreamFlood.showDepth = value
 }
 
-function toggleDownstreamPanel() {
-  downstreamOpen.value = !downstreamOpen.value
-  if (downstreamOpen.value) void nextTick(drawDownstream)
-}
-
 /** Discharge in the river below the dam: what the spillway lets through on top of the base flow, or the figure set by hand. */
 function downstreamTargetFlow(): number {
   if (downstreamSource.value === 'manual') return downstreamManualQ.value
@@ -2555,7 +2545,7 @@ function refreshDownstreamStatus() {
     length: stats.length
   }
   // The chart's canvas appears with the first figures, so it is drawn once it is there.
-  if (downstreamOpen.value) void nextTick(drawDownstream)
+  void nextTick(drawDownstream)
 }
 
 function drawDownstream() {
@@ -3329,17 +3319,386 @@ async function switchTreeRenderMode(mode: TreeRenderMode) {
     }
   }
 
-function debugHiddenByUrl(): boolean {
-  const value = new URLSearchParams(window.location.search).get('debug')?.toLowerCase() ?? ''
-  return value === '0' || value === 'false' || value === 'off' || value === 'hide'
+// ---------------------------------------------------------------------------
+// The interface (src/ui): what it reads and what it may ask of the scene.
+// ---------------------------------------------------------------------------
+
+const SEASON_UI_LABELS: Record<string, string> = { spring: '春', summer: '夏', autumn: '秋', winter: '冬' }
+/** Seconds a turn of the seasons takes when they turn by themselves. */
+let seasonCyclePeriod = 20
+/** Whether the glowing road lines are wanted at night. */
+let roadHighlightOn = true
+
+const uiState: SceneUiState = reactive<SceneUiState>({
+  ready: false,
+  time: {
+    hour: atmosphereTimeOfDay,
+    day: atmosphereDayOfYear,
+    daysInYear: daysInYear(ATMOSPHERE_YEAR),
+    year: ATMOSPHERE_YEAR,
+    night: false
+  },
+  weather: { kind: 'clear', kinds: WEATHER_KINDS.map((item) => ({ ...item })) },
+  season: {
+    id: seasonCycle.season,
+    options: SEASONS.map((id) => ({ id, label: SEASON_UI_LABELS[id] ?? SEASON_LABELS[id] ?? id })),
+    followsDate: linkSeasonToDay,
+    autoCycle: false,
+    cycleSeconds: seasonCyclePeriod
+  },
+  night: {
+    lights: nightLighting.enabled,
+    lightIntensity: nightLighting.intensity,
+    roadHighlightAvailable: false,
+    roadHighlight: roadHighlightOn,
+    moonFollowsDate: true,
+    moonPhase: 0.5
+  },
+  clouds: { available: false, visible: true, coverage: 0.5 },
+  water: {
+    available: false,
+    rise: 0,
+    maxRise: 0,
+    rising: false,
+    speed: waterLevel.speed,
+    elevation: null,
+    depthShown: true,
+    depthClasses: FLOOD_DEPTH_CLASSES.map(({ label, color }) => ({ label, color })),
+    gaugeShown: true,
+    levels: []
+  },
+  spillway: { open: false, openingPct: 0, gatePct: 0, discharge: 0, head: 0, velocity: 0, regime: '' },
+  routing: {
+    available: false,
+    presetId: 'design',
+    presets: FLOOD_PRESETS.map(({ id, name, peak }) => ({ id, name, peak })),
+    mode: 'auto',
+    modes: (Object.keys(DISPATCH_LABELS) as DispatchMode[]).map((id) => ({ id, label: DISPATCH_LABELS[id] })),
+    start: 'floodLimit',
+    speed: 2,
+    speeds: [...ROUTING_SPEEDS],
+    running: false,
+    chartColors: { ...ROUTING_CHART_COLORS },
+    status: emptyRoutingStatus()
+  },
+  downstream: {
+    shown: false,
+    source: 'linked',
+    manualQ: 1500,
+    baseFlow: DEFAULT_DOWNSTREAM_FLOOD.baseFlow,
+    depth: false,
+    depthClasses: DOWNSTREAM_DEPTH_CLASSES.map(({ label, color }) => ({ label, color })),
+    status: { building: false, ready: false, discharge: 0, floodedArea: 0, floodedDepth: 0, maxRise: 0, maxRiseAt: 0, length: 0 }
+  },
+  tower: { layerCount: 0, shown: 0, playing: false },
+  views: [
+    { id: 'overview', label: '全景' },
+    { id: 'dam', label: '大坝' },
+    { id: 'spillway', label: '泄洪洞' },
+    { id: 'tower', label: '进水塔' },
+    { id: 'downstream', label: '下游河道' }
+  ]
+}) as SceneUiState
+
+// What the scene already keeps in refs goes over as it changes.
+watchEffect(() => {
+  uiState.ready = !loading.value && !errorMessage.value && !sceneLoading.value && !introFlying.value
+  uiState.weather.kind = weatherKind.value
+})
+watchEffect(() => {
+  const water = uiState.water
+  water.available = waterRiseMax.value > 0
+  water.rise = waterRiseShown.value
+  water.maxRise = waterRiseMax.value
+  water.rising = waterRising.value
+  water.elevation = waterElevationShown.value
+  water.depthShown = waterDepthShown.value
+  water.gaugeShown = gaugeShown.value
+  water.levels = gaugeRows.value
+})
+watchEffect(() => {
+  Object.assign(uiState.spillway, spillwayStatus.value)
+  uiState.spillway.open = spillwayOpen.value
+  uiState.spillway.openingPct = spillwayOpeningPct.value
+})
+watchEffect(() => {
+  const routing = uiState.routing
+  routing.available = waterRiseMax.value > 0
+  routing.presetId = routingPresetId.value
+  routing.mode = routingMode.value
+  routing.start = routingStart.value
+  routing.speed = routingSpeed.value
+  routing.running = routingRunning.value
+  Object.assign(routing.status, routingStatus.value)
+})
+watchEffect(() => {
+  const downstream = uiState.downstream
+  downstream.shown = downstreamShown.value
+  downstream.source = downstreamSource.value
+  downstream.manualQ = downstreamManualQ.value
+  downstream.depth = downstreamDepth.value
+  Object.assign(downstream.status, downstreamStatus.value)
+})
+watchEffect(() => {
+  uiState.tower.layerCount = towerLayerCount.value
+  uiState.tower.shown = towerShown.value
+  uiState.tower.playing = towerPlaying.value
+})
+
+/**
+ * Carries over what the scene keeps in plain variables, where the debug panel
+ * and the seasons' own clock change it too: called a few times a second and
+ * after every action.
+ */
+function syncUiState() {
+  const { time, season, night, clouds, water } = uiState
+  time.hour = atmosphereTimeOfDay
+  time.day = atmosphereDayOfYear
+  // Night is whenever it is dark, however the clock got there; the night switch
+  // then goes back to the hour it was last left in daylight.
+  nightMode.value = Number(weatherState.night.value) > 0.5
+  time.night = nightMode.value
+  season.id = seasonCycle.season
+  season.followsDate = linkSeasonToDay
+  season.autoCycle = seasonCycle.cycleSeconds > 0
+  if (seasonCycle.cycleSeconds > 0) seasonCyclePeriod = seasonCycle.cycleSeconds
+  season.cycleSeconds = seasonCyclePeriod
+  night.lights = nightLighting.enabled
+  night.lightIntensity = nightLighting.intensity
+  night.roadHighlightAvailable = roadHighlight !== null
+  night.roadHighlight = roadHighlightOn
+  night.moonFollowsDate = moonPhaseFollowsDate
+  night.moonPhase = currentMoonPhase()
+  clouds.available = volumeCloud !== null
+  if (volumeCloud) {
+    clouds.visible = volumeCloud.mesh.visible
+    // Under rain, snow or fog the sky is closed over; the figure shown is the clear-weather one.
+    clouds.coverage = weatherBase.coverage ?? Number(volumeCloud.params.coverage.value)
+  }
+  water.speed = waterLevel.speed
+}
+
+function setRoadHighlightOn(value: boolean) {
+  roadHighlightOn = value
+  roadHighlight?.setEnabled(value)
+}
+
+/** Horizontal direction from the intake tower to where its view stands. */
+const TOWER_VIEW_BEARING = new THREE.Vector3(Math.cos(THREE.MathUtils.degToRad(248)), 0, Math.sin(THREE.MathUtils.degToRad(248)))
+
+/** Standing places for the interface's view buttons. */
+function uiView(id: UiViewId): { position: THREE.Vector3; target: THREE.Vector3 } | null {
+  if (id === 'overview') return { position: PRESET_VIEW.position.clone(), target: PRESET_VIEW.target.clone() }
+  if (id === 'spillway') {
+    ensureSpillway(true)
+    return spillwayView()
+  }
+  // Down the valley, as the spillway runs; before it is built, away from the reservoir.
+  const downstream = new THREE.Vector3(1, 0, 0)
+  if (spillway) downstream.copy(spillway.layout.direction).setY(0).normalize()
+  else {
+    const site = findGaugeSite()
+    if (site) downstream.copy(site.towardDam)
+  }
+  const across = new THREE.Vector3(-downstream.z, 0, downstream.x)
+  if (id === 'dam') {
+    if (!damBox) return null
+    const centre = damBox.getCenter(new THREE.Vector3())
+    const size = damBox.getSize(new THREE.Vector3())
+    const span = Math.max(size.x, size.z)
+    return {
+      position: centre
+        .clone()
+        .addScaledVector(downstream, span * 1.08)
+        .addScaledVector(across, span * 0.4)
+        .add(new THREE.Vector3(0, size.y * 0.5 + span * 0.38, 0)),
+      target: centre.clone().add(new THREE.Vector3(0, size.y * 0.1, 0))
+    }
+  }
+  if (id === 'tower') {
+    if (!towerReveal) return null
+    const box = towerReveal.bounds()
+    if (box.isEmpty()) return null
+    const centre = box.getCenter(new THREE.Vector3())
+    const size = box.getSize(new THREE.Vector3())
+    // From over the left bank, where the tower, its bridge and the water in front of it all show.
+    const reach = Math.max(size.y * 2.3, 120)
+    return {
+      position: centre
+        .clone()
+        .add(TOWER_VIEW_BEARING.clone().multiplyScalar(reach))
+        .add(new THREE.Vector3(0, reach * 0.48, 0)),
+      target: centre.clone().add(new THREE.Vector3(0, size.y * 0.05, 0))
+    }
+  }
+  return null
+}
+
+function flyToUiView(id: UiViewId) {
+  if (id === 'downstream') {
+    void flyToDownstream()
+    return
+  }
+  const view = uiView(id)
+  if (!view || !camera) return
+  // A long way gets a little longer, so the ground does not rush past.
+  const distance = camera.position.distanceTo(view.position)
+  void animateCameraToView(view, THREE.MathUtils.clamp(1.6 + distance / 9000, 1.8, 3.6))
+}
+
+const sceneUi: SceneUi = {
+  state: uiState,
+  actions: {
+    setHour(hour) {
+      setAtmosphereTime(hour)
+      syncUiState()
+    },
+    setDay(day) {
+      setAtmosphereDay(day)
+      syncUiState()
+    },
+    setNight(night) {
+      setNightMode(night)
+      syncUiState()
+    },
+    setWeather(kind) {
+      if (WEATHER_KINDS.some((item) => item.id === kind)) setWeather(kind as WeatherKind)
+    },
+    setSeason(id) {
+      if (!SEASONS.includes(id as SeasonId)) return
+      linkSeasonToDay = false
+      seasonCycle.setCycleSeconds(0)
+      setTreeSeason(id, 2)
+      syncUiState()
+    },
+    setSeasonFollowsDate(value) {
+      linkSeasonToDay = value
+      if (value) {
+        seasonCycle.setCycleSeconds(0)
+        syncTreeSeasonFromDayOfYear(atmosphereDayOfYear, 1.5)
+      }
+      syncUiState()
+    },
+    setSeasonAutoCycle(value) {
+      if (value) linkSeasonToDay = false
+      seasonCycle.setCycleSeconds(value ? Math.max(seasonCyclePeriod, 8) : 0)
+      syncUiState()
+    },
+    setSeasonCycleSeconds(seconds) {
+      seasonCyclePeriod = THREE.MathUtils.clamp(seconds, 8, 120)
+      if (seasonCycle.cycleSeconds > 0) seasonCycle.setCycleSeconds(seasonCyclePeriod)
+      syncUiState()
+    },
+    setNightLights(value) {
+      nightLighting.enabled = value
+      applyNightLighting()
+      syncUiState()
+    },
+    setNightLightIntensity(value) {
+      nightLighting.intensity = THREE.MathUtils.clamp(value, 0, 3)
+      applyNightLighting()
+      syncUiState()
+    },
+    setRoadHighlight(value) {
+      setRoadHighlightOn(value)
+      syncUiState()
+    },
+    setMoonFollowsDate(value) {
+      setMoonPhase(value ? null : currentMoonPhase())
+      syncUiState()
+    },
+    setMoonPhase(phase) {
+      setMoonPhase(phase)
+      syncUiState()
+    },
+    setCloudsVisible(value) {
+      if (volumeCloud) volumeCloud.mesh.visible = value
+      syncUiState()
+    },
+    setCloudCoverage(value) {
+      const coverage = THREE.MathUtils.clamp(value, 0, 1)
+      // While the weather holds the sky, it works from this figure.
+      if (weatherBase.coverage !== undefined) weatherBase.coverage = coverage
+      else if (volumeCloud) volumeCloud.params.coverage.value = coverage
+      syncUiState()
+    },
+    playWaterRise,
+    pauseWaterRise,
+    resetWaterRise,
+    setWaterRise(metres) {
+      if (!reservoirWater || reservoirWater.maxLevelRise <= 0) return
+      pauseRouting()
+      waterRiseGoal = null
+      waterLevel.rise = THREE.MathUtils.clamp(metres, 0, reservoirWater.maxLevelRise)
+      applyWaterRise()
+    },
+    setWaterRiseSpeed(metresPerSecond) {
+      waterLevel.speed = THREE.MathUtils.clamp(metresPerSecond, 0.2, 20)
+      syncUiState()
+    },
+    setWaterDepthShown,
+    setGaugeShown,
+    setSpillwayOpen(open) {
+      setSpillwayOpen(open)
+    },
+    setSpillwayOpening(share) {
+      setSpillwayOpening(share)
+    },
+    setRoutingPreset(id) {
+      if (FLOOD_PRESETS.some((item) => item.id === id)) routingPresetId.value = id
+    },
+    setRoutingMode(mode) {
+      if (mode in DISPATCH_LABELS) routingMode.value = mode as DispatchMode
+    },
+    setRoutingStart(start) {
+      routingStart.value = start
+    },
+    setRoutingSpeed(speed) {
+      if (Number.isFinite(speed) && speed > 0) routingSpeed.value = speed
+    },
+    startRouting,
+    pauseRouting,
+    resetRouting,
+    attachRoutingChart(canvas) {
+      routingCanvas.value = canvas
+      if (canvas) void nextTick(drawRouting)
+    },
+    setDownstreamShown(value) {
+      void setDownstreamShown(value)
+    },
+    setDownstreamSource(source) {
+      downstreamSource.value = source
+    },
+    setDownstreamManualQ(discharge) {
+      downstreamManualQ.value = THREE.MathUtils.clamp(discharge, 0, 5000)
+    },
+    setDownstreamDepth,
+    attachDownstreamChart(canvas) {
+      downstreamCanvas.value = canvas
+      if (canvas) void nextTick(drawDownstream)
+    },
+    playTower() {
+      playIntakeTower()
+    },
+    showTowerLayers(count) {
+      showIntakeTower(count)
+    },
+    flyToView: flyToUiView
+  }
+}
+
+function debugShownByUrl(): boolean {
+  const value = new URLSearchParams(window.location.search).get('debug')?.toLowerCase()
+  if (value === undefined) return false
+  return !(value === '0' || value === 'false' || value === 'off' || value === 'hide')
 }
 
 function setDebugUiVisible(visible: boolean) {
   showDebugUi.value = visible
   debugGui?.show(visible)
   const url = new URL(window.location.href)
-  if (visible) url.searchParams.delete('debug')
-  else url.searchParams.set('debug', '0')
+  if (visible) url.searchParams.set('debug', '1')
+  else url.searchParams.delete('debug')
   history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
 }
 
@@ -3412,10 +3771,11 @@ function setupDebugPanel() {
 
   const gui = new GUI({ title: '场景参数', autoPlace: false })
   gui.domElement.style.position = 'absolute'
-  gui.domElement.style.left = '16px'
-  gui.domElement.style.bottom = '16px'
+  // Under the top bar on the right, over the scene-settings drawer when that is open.
+  gui.domElement.style.right = '16px'
+  gui.domElement.style.top = '88px'
   gui.domElement.style.zIndex = '20'
-  gui.domElement.style.maxHeight = 'calc(100vh - 96px)'
+  gui.domElement.style.maxHeight = 'calc(100vh - 168px)'
   gui.domElement.style.overflowY = 'auto'
   gui.domElement.style.setProperty('--width', '260px')
   containerRef.value.appendChild(gui.domElement)
@@ -3775,7 +4135,12 @@ function setupDebugPanel() {
   if (roadHighlight) {
     const highlight = roadHighlight
     const roadParams = {
-      enabled: true,
+      get enabled() {
+        return roadHighlightOn
+      },
+      set enabled(value: boolean) {
+        setRoadHighlightOn(value)
+      },
       coreColor: ROAD_CORE_COLOR,
       rimColor: ROAD_RIM_COLOR,
       intensity: ROAD_INTENSITY,
@@ -3784,9 +4149,7 @@ function setupDebugPanel() {
       bloomRadius: Number(roadBloom?.radius.value ?? 0.42)
     }
     const roadFolder = gui.addFolder('道路')
-    roadFolder.add(roadParams, 'enabled').name('夜间高亮').onChange((value: boolean) => {
-      highlight.setEnabled(value)
-    })
+    roadFolder.add(roadParams, 'enabled').name('夜间高亮').listen()
     roadFolder.addColor(roadParams, 'coreColor').name('中线色').onChange((value: string) => {
       highlight.setCoreColor(value)
     })
@@ -4176,6 +4539,7 @@ async function loadAllModels() {
         roadHighlight.setRimColor(ROAD_RIM_COLOR)
         roadHighlight.setIntensity(ROAD_INTENSITY)
         roadHighlight.setSpeed(ROAD_SPEED)
+        roadHighlight.setEnabled(roadHighlightOn)
         applySunIntensity()
       }
       if (/SM_MS_BT/i.test(url)) {
@@ -4550,6 +4914,8 @@ async function initScene() {
         setTime: (h: number) => setAtmosphereTime(h),
         setDay: (day: number) => setAtmosphereDay(day),
         setMoonPhase: (phase: number | null) => setMoonPhase(phase),
+        ui: sceneUi,
+        uiView,
         get moon() {
           return {
             phase: currentMoonPhase(),
@@ -4904,208 +5270,7 @@ onBeforeUnmount(() => {
     </Transition>
 
     <div v-if="errorMessage" class="overlay error">{{ errorMessage }}</div>
-    <button
-      v-if="!loading && !errorMessage && !sceneLoading && !introFlying"
-      type="button"
-      class="debug-toggle"
-      @click="toggleDebugUi"
-    >
-      {{ showDebugUi ? '隐藏调试' : '显示调试' }}
-    </button>
-    <button
-      v-if="!loading && !errorMessage && !sceneLoading && !introFlying"
-      type="button"
-      class="debug-toggle night-toggle"
-      @click="setNightMode(!nightMode)"
-    >
-      {{ nightMode ? '切到白天' : '切到夜景' }}
-    </button>
-    <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying && waterRiseMax > 0" class="routing-panel">
-      <div class="routing-head">
-        <button type="button" class="routing-title" @click="toggleRoutingPanel">
-          调洪演算 {{ routingOpen ? '▾' : '▸' }}
-        </button>
-        <span v-if="routingStatus.active" class="routing-clock">
-          {{ routingStatus.hour.toFixed(1) }} / {{ routingStatus.duration }} h{{ routingRunning ? '' : routingStatus.finished ? ' 已结束' : ' 暂停' }}
-        </span>
-      </div>
-      <template v-if="routingOpen">
-        <div class="routing-controls">
-          <label>
-            <span>来水</span>
-            <select v-model="routingPresetId" :disabled="routingStatus.active && !routingStatus.finished">
-              <option v-for="item in FLOOD_PRESETS" :key="item.id" :value="item.id">
-                {{ item.name }} · 洪峰 {{ item.peak }}
-              </option>
-            </select>
-          </label>
-          <label>
-            <span>调度</span>
-            <select v-model="routingMode">
-              <option v-for="(label, id) in DISPATCH_LABELS" :key="id" :value="id">{{ label }}</option>
-            </select>
-          </label>
-          <label>
-            <span>起调</span>
-            <select v-model="routingStart" :disabled="routingStatus.active && !routingStatus.finished">
-              <option value="floodLimit">汛限水位</option>
-              <option value="current">当前水位</option>
-            </select>
-          </label>
-          <label>
-            <span>速度</span>
-            <select v-model.number="routingSpeed">
-              <option v-for="speed in ROUTING_SPEEDS" :key="speed" :value="speed">1 秒 = {{ speed }} 小时</option>
-            </select>
-          </label>
-        </div>
-        <div class="routing-actions">
-          <button type="button" :disabled="routingRunning" @click="startRouting">
-            {{ routingStatus.active && !routingStatus.finished ? '继续' : '开始演算' }}
-          </button>
-          <button type="button" :disabled="!routingRunning" @click="pauseRouting">暂停</button>
-          <button type="button" :disabled="!routingStatus.active" @click="resetRouting">重置</button>
-        </div>
-        <canvas ref="routingCanvas" class="routing-chart"></canvas>
-        <div class="routing-legend">
-          <span><i :style="{ background: ROUTING_CHART_COLORS.inflow }"></i>入库流量</span>
-          <span><i :style="{ background: ROUTING_CHART_COLORS.outflow }"></i>出库流量</span>
-          <span><i :style="{ background: ROUTING_CHART_COLORS.level }"></i>库水位（右轴）</span>
-        </div>
-        <div v-if="routingStatus.active" class="routing-stats">
-          <span>库水位</span><b>{{ routingStatus.level.toFixed(2) }} m</b>
-          <span>闸门开度</span><b>{{ (routingStatus.opening * 100).toFixed(0) }}%</b>
-          <span>入库</span><b>{{ routingStatus.inflow.toFixed(0) }} m³/s</b>
-          <span>出库</span><b>{{ routingStatus.outflow.toFixed(0) }} m³/s</b>
-          <span>入库洪峰</span><b>{{ routingStatus.peakInflow.toFixed(0) }} m³/s</b>
-          <span>最大下泄</span><b>{{ routingStatus.peakOutflow.toFixed(0) }} m³/s</b>
-          <span>最高水位</span><b>{{ routingStatus.maxLevel.toFixed(2) }} m</b>
-          <span>削峰率</span>
-          <b>{{ routingStatus.peakInflow > 0 ? Math.round((1 - routingStatus.peakOutflow / routingStatus.peakInflow) * 100) : 0 }}%</b>
-        </div>
-        <div v-if="routingStatus.active && routingStatus.maxLevel > routingStatus.checkLevel" class="routing-warn">
-          最高水位超过校核洪水位{{ routingStatus.maxLevel > routingStatus.shownLimit ? `；画面水面最高只显示到 ${routingStatus.shownLimit.toFixed(1)} m` : '' }}
-        </div>
-      </template>
-    </div>
-    <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying" class="right-dock">
-    <div class="spill-panel flood-panel">
-      <div class="spill-head">
-        <button type="button" class="flood-title" @click="toggleDownstreamPanel">
-          下游行洪淹没 {{ downstreamOpen ? '▾' : '▸' }}
-        </button>
-        <button
-          type="button"
-          class="spill-toggle"
-          :class="{ on: downstreamShown }"
-          :disabled="downstreamStatus.building"
-          @click="setDownstreamShown(!downstreamShown)"
-        >
-          {{ downstreamStatus.building ? '计算中…' : downstreamShown ? '隐藏' : '显示' }}
-        </button>
-      </div>
-      <template v-if="downstreamOpen">
-        <div class="spill-presets flood-source">
-          <button type="button" :class="{ on: downstreamSource === 'linked' }" @click="downstreamSource = 'linked'">
-            联动泄洪
-          </button>
-          <button type="button" :class="{ on: downstreamSource === 'manual' }" @click="downstreamSource = 'manual'">
-            指定流量
-          </button>
-        </div>
-        <label v-if="downstreamSource === 'manual'" class="spill-slider">
-          <span>流量</span>
-          <input v-model.number="downstreamManualQ" type="range" min="0" max="5000" step="50" />
-          <span class="spill-num flood-num">{{ downstreamManualQ }}</span>
-        </label>
-        <div v-else class="flood-note">泄洪洞泄量 + 河道基流 {{ DEFAULT_DOWNSTREAM_FLOOD.baseFlow }} m³/s</div>
-        <template v-if="downstreamStatus.ready && downstreamShown">
-          <div class="spill-row spill-q">
-            <span>下游流量</span><span>{{ downstreamStatus.discharge.toFixed(0) }} m³/s</span>
-          </div>
-          <div class="spill-row"><span>新增淹没面积</span><span>{{ downstreamStatus.floodedArea.toFixed(2) }} km²</span></div>
-          <div class="spill-row"><span>滩地最大水深</span><span>{{ downstreamStatus.floodedDepth.toFixed(1) }} m</span></div>
-          <div class="spill-row">
-            <span>最大水位涨幅</span>
-            <span>{{ downstreamStatus.maxRise.toFixed(1) }} m（{{ (downstreamStatus.maxRiseAt / 1000).toFixed(1) }} km）</span>
-          </div>
-          <div class="flood-chart-title">沿程水位涨幅（坝下 {{ (downstreamStatus.length / 1000).toFixed(1) }} km）</div>
-          <canvas ref="downstreamCanvas" class="flood-chart"></canvas>
-          <label class="flood-check">
-            <input
-              type="checkbox"
-              :checked="downstreamDepth"
-              @change="setDownstreamDepth(($event.target as HTMLInputElement).checked)"
-            />
-            按淹没水深着色
-          </label>
-          <div v-if="downstreamDepth" class="flood-legend">
-            <span v-for="item in DOWNSTREAM_DEPTH_CLASSES" :key="item.label">
-              <i :style="{ background: item.color }"></i>{{ item.label }}
-            </span>
-          </div>
-        </template>
-        <div v-else-if="!downstreamShown" class="flood-note">点“显示”计算坝下河道的淹没范围。</div>
-        <div class="spill-presets">
-          <button type="button" @click="flyToDownstream">查看下游</button>
-        </div>
-        <div class="flood-note">恒定均匀流逐断面估算；糙率、基流为占位值。</div>
-      </template>
-    </div>
-    <div class="spill-panel">
-      <div class="spill-head">
-        <span class="spill-title">泄洪洞闸门</span>
-        <button type="button" class="spill-toggle" :class="{ on: spillwayOpen }" @click="setSpillwayOpen(!spillwayOpen)">
-          {{ spillwayOpen ? '关闸' : '开闸泄洪' }}
-        </button>
-      </div>
-      <label class="spill-slider">
-        <span>开度</span>
-        <input
-          type="range"
-          min="0"
-          max="100"
-          step="5"
-          :value="spillwayOpeningPct"
-          @input="setSpillwayOpening(Number(($event.target as HTMLInputElement).value) / 100)"
-        />
-        <span class="spill-num">{{ spillwayOpeningPct }}%</span>
-      </label>
-      <div class="spill-presets">
-        <button
-          v-for="pct in [0, 25, 50, 75, 100]"
-          :key="pct"
-          type="button"
-          :class="{ on: spillwayOpeningPct === pct }"
-          @click="setSpillwayOpening(pct / 100)"
-        >
-          {{ pct }}
-        </button>
-      </div>
-      <div class="spill-row"><span>闸门实际开度</span><span>{{ spillwayStatus.gatePct }}%</span></div>
-      <div class="spill-row spill-q">
-        <span>泄量</span><span>{{ spillwayStatus.discharge.toFixed(0) }} m³/s</span>
-      </div>
-      <div class="spill-row"><span>堰顶以上水头</span><span>{{ spillwayStatus.head.toFixed(1) }} m</span></div>
-      <div class="spill-row"><span>闸孔流速</span><span>{{ spillwayStatus.velocity.toFixed(1) }} m/s</span></div>
-      <div class="spill-row"><span>流态</span><span>{{ spillwayStatus.regime }}</span></div>
-    </div>
-    </div>
-    <div
-      v-if="!loading && !errorMessage && !sceneLoading && !introFlying"
-      class="weather-bar"
-    >
-      <span class="weather-label">天气</span>
-      <button
-        v-for="item in WEATHER_KINDS"
-        :key="item.id"
-        type="button"
-        :class="{ on: weatherKind === item.id }"
-        @click="setWeather(item.id)"
-      >
-        {{ item.label }}
-      </button>
-    </div>
+    <SceneHud v-if="!loading && !errorMessage" :ui="sceneUi" />
     <div v-if="showDebugUi && !loading && !errorMessage && !sceneLoading && !introFlying" class="status-panel">
       <div class="status-text">{{ progressText }}</div>
       <div v-if="failedModels.length" class="status-error">
@@ -5124,62 +5289,6 @@ onBeforeUnmount(() => {
       <div class="stats-row"><span>贴图数量</span><span>{{ statsTextures }}</span></div>
       <div class="stats-row"><span>显存占用（估算）</span><span>{{ statsVram }}</span></div>
       <div class="stats-row"><span>植被</span><span>{{ statsTrees }}</span></div>
-    </div>
-    <div
-      v-if="showDebugUi && !loading && !errorMessage && !sceneLoading && !introFlying && towerLayerCount"
-      class="tower-panel"
-    >
-      <div class="pick-title">进水塔分层</div>
-      <div class="pick-row">
-        <span>已叠层</span>
-        <span>{{ towerShown }} / {{ towerLayerCount }}</span>
-      </div>
-      <div class="tower-actions">
-        <button type="button" :disabled="towerPlaying" @click="playIntakeTower">逐层累加</button>
-        <button type="button" @click="showIntakeTower(towerShown - 1)">收一层</button>
-        <button type="button" @click="showIntakeTower(towerShown + 1)">加一层</button>
-      </div>
-      <template v-if="waterRiseMax > 0">
-        <div class="pick-title water-title">库区水位</div>
-        <div class="pick-row">
-          <span>已上涨</span>
-          <span>{{ waterRiseShown.toFixed(1) }} / {{ waterRiseMax.toFixed(0) }} m</span>
-        </div>
-        <div v-if="waterElevationShown !== null" class="pick-row">
-          <span>当前水位</span>
-          <span>{{ waterElevationShown.toFixed(1) }} m</span>
-        </div>
-        <div v-for="row in gaugeRows" :key="row.id" class="gauge-row" :class="{ 'gauge-row--reached': row.delta >= -0.05 }">
-          <span class="depth-swatch" :style="{ background: row.color }"></span>
-          <span class="gauge-name">{{ row.name }}</span>
-          <span class="gauge-elev">{{ row.elevation.toFixed(1) }}</span>
-          <span class="gauge-delta">{{ row.delta >= 0 ? '+' : '' }}{{ row.delta.toFixed(1) }}</span>
-        </div>
-        <div class="tower-actions">
-          <button type="button" :disabled="waterRising" @click="playWaterRise">水位上涨</button>
-          <button type="button" :disabled="!waterRising" @click="pauseWaterRise">暂停</button>
-          <button type="button" @click="resetWaterRise">复位</button>
-        </div>
-        <div class="tower-actions">
-          <button type="button" @click="setWaterDepthShown(!waterDepthShown)">
-            水深分级：{{ waterDepthShown ? '开' : '关' }}
-          </button>
-          <button type="button" @click="setGaugeShown(!gaugeShown)">
-            水位标尺：{{ gaugeShown ? '开' : '关' }}
-          </button>
-        </div>
-      </template>
-    </div>
-    <div
-      v-if="!loading && !errorMessage && !sceneLoading && !introFlying && waterDepthShown && waterRiseShown > 0"
-      class="depth-legend"
-      :class="{ 'depth-legend--shifted': waterRiseMax > 0 && routingOpen }"
-    >
-      <div class="pick-title">淹没水深</div>
-      <div v-for="item in FLOOD_DEPTH_CLASSES" :key="item.label" class="depth-row">
-        <span class="depth-swatch" :style="{ background: item.color }"></span>
-        <span>{{ item.label }}</span>
-      </div>
     </div>
     <div v-if="showDebugUi && !loading && !errorMessage && !sceneLoading && !introFlying && pickedModelName" class="pick-panel">
       <div class="pick-title">已拾取</div>
@@ -5208,212 +5317,6 @@ onBeforeUnmount(() => {
   display: block;
   width: 100%;
   height: 100%;
-}
-
-.debug-toggle {
-  position: absolute;
-  right: 16px;
-  bottom: 16px;
-  z-index: 21;
-  padding: 6px 10px;
-  border: 1px solid rgba(158, 208, 255, 0.35);
-  border-radius: 4px;
-  background: rgba(17, 19, 24, 0.72);
-  color: #f5f7fa;
-  font: 13px 'Noto Sans SC', sans-serif;
-  cursor: pointer;
-}
-
-.night-toggle {
-  right: 104px;
-}
-
-.right-dock {
-  position: absolute;
-  right: 16px;
-  bottom: 52px;
-  z-index: 21;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 8px;
-}
-
-.flood-panel {
-  width: 270px !important;
-}
-
-.flood-title {
-  border: none !important;
-  padding: 0 !important;
-  font-weight: 500;
-}
-
-.flood-source button {
-  flex: 1;
-}
-
-.flood-num {
-  width: 40px;
-}
-
-.flood-note {
-  margin: 4px 0;
-  color: rgba(245, 247, 250, 0.6);
-  font-size: 11px;
-}
-
-.flood-chart-title {
-  margin-top: 6px;
-  color: rgba(245, 247, 250, 0.75);
-  font-size: 11px;
-}
-
-.flood-chart {
-  display: block;
-  width: 100%;
-  height: 96px;
-}
-
-.flood-check {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 4px;
-  cursor: pointer;
-}
-
-.flood-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px 10px;
-  margin-top: 4px;
-  font-size: 11px;
-}
-
-.flood-legend i {
-  display: inline-block;
-  width: 10px;
-  height: 10px;
-  margin-right: 4px;
-  border-radius: 2px;
-  vertical-align: -1px;
-}
-
-.spill-panel {
-  position: relative;
-  width: 230px;
-  padding: 8px 10px;
-  border: 1px solid rgba(158, 208, 255, 0.35);
-  border-radius: 4px;
-  background: rgba(17, 19, 24, 0.72);
-  color: #f5f7fa;
-  font: 12px 'Noto Sans SC', sans-serif;
-  font-variant-numeric: tabular-nums;
-}
-
-.spill-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 6px;
-}
-
-.spill-title {
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.spill-panel button {
-  padding: 3px 9px;
-  border: 1px solid rgba(158, 208, 255, 0.35);
-  border-radius: 3px;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-}
-
-.spill-panel button.on {
-  border-color: rgba(158, 208, 255, 0.8);
-  background: rgba(40, 84, 130, 0.82);
-}
-
-.spill-slider {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.spill-slider input {
-  flex: 1;
-  min-width: 0;
-  accent-color: #6fb6ff;
-}
-
-.spill-num {
-  width: 34px;
-  text-align: right;
-}
-
-.spill-presets {
-  display: flex;
-  gap: 4px;
-  margin: 4px 0 6px;
-}
-
-.spill-presets button {
-  flex: 1;
-  padding: 2px 0;
-}
-
-.spill-row {
-  display: flex;
-  justify-content: space-between;
-  line-height: 1.6;
-  opacity: 0.85;
-}
-
-.spill-q {
-  font-size: 14px;
-  font-weight: 500;
-  opacity: 1;
-  color: #9ed0ff;
-}
-
-.weather-bar {
-  position: absolute;
-  right: 192px;
-  bottom: 16px;
-  z-index: 21;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px 4px 3px 10px;
-  border: 1px solid rgba(158, 208, 255, 0.35);
-  border-radius: 4px;
-  background: rgba(17, 19, 24, 0.72);
-  color: #f5f7fa;
-  font: 13px 'Noto Sans SC', sans-serif;
-}
-
-.weather-label {
-  margin-right: 6px;
-  opacity: 0.7;
-}
-
-.weather-bar button {
-  padding: 3px 9px;
-  border: 0;
-  border-radius: 3px;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-}
-
-.weather-bar button.on {
-  background: rgba(158, 208, 255, 0.28);
 }
 
 .boot-overlay {
@@ -5594,8 +5497,8 @@ onBeforeUnmount(() => {
 .status-panel {
   position: absolute;
   left: 16px;
-  top: 16px;
-  max-width: min(720px, calc(100vw - 32px));
+  bottom: 212px;
+  max-width: min(420px, calc(100vw - 32px));
   padding: 12px 14px;
   border-radius: 8px;
   background: rgba(17, 19, 24, 0.72);
@@ -5626,8 +5529,8 @@ onBeforeUnmount(() => {
 
 .stats-panel {
   position: absolute;
-  right: 16px;
-  top: 16px;
+  left: 16px;
+  bottom: 16px;
   min-width: 220px;
   padding: 10px 12px;
   border-radius: 8px;
@@ -5650,50 +5553,10 @@ onBeforeUnmount(() => {
   text-align: right;
 }
 
-.tower-panel {
-  position: absolute;
-  left: 16px;
-  top: 16px;
-  min-width: 220px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: rgba(17, 19, 24, 0.78);
-  color: #f5f7fa;
-  font-size: 13px;
-  line-height: 1.5;
-  z-index: 6;
-}
-
-.tower-actions {
-  display: flex;
-  gap: 6px;
-  margin-top: 8px;
-}
-
-.tower-actions button {
-  flex: 1;
-  padding: 4px 6px;
-  border: 1px solid rgba(158, 208, 255, 0.35);
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.06);
-  color: #f5f7fa;
-  font: inherit;
-  cursor: pointer;
-}
-
-.tower-actions button:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.water-title {
-  margin-top: 12px;
-}
-
 .pick-panel {
   position: absolute;
-  right: 16px;
-  top: 210px;
+  left: 440px;
+  bottom: 16px;
   min-width: 220px;
   max-width: min(360px, calc(100vw - 32px));
   padding: 10px 12px;
@@ -5704,186 +5567,6 @@ onBeforeUnmount(() => {
   line-height: 1.5;
   pointer-events: none;
   z-index: 5;
-}
-
-.routing-panel {
-  position: absolute;
-  left: 16px;
-  bottom: 16px;
-  z-index: 21;
-  width: 360px;
-  padding: 8px 10px;
-  border: 1px solid rgba(158, 208, 255, 0.35);
-  border-radius: 4px;
-  background: rgba(17, 19, 24, 0.78);
-  color: #f5f7fa;
-  font: 12px 'Noto Sans SC', sans-serif;
-  font-variant-numeric: tabular-nums;
-}
-
-.routing-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.routing-panel button,
-.routing-panel select {
-  padding: 3px 8px;
-  border: 1px solid rgba(158, 208, 255, 0.35);
-  border-radius: 3px;
-  background: rgba(17, 19, 24, 0.6);
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-}
-
-.routing-panel button:disabled,
-.routing-panel select:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.routing-panel .routing-title {
-  padding: 0;
-  border: 0;
-  background: none;
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.routing-clock {
-  color: #9ed0ff;
-}
-
-.routing-controls {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px 8px;
-  margin: 8px 0 6px;
-}
-
-.routing-controls label {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.routing-controls select {
-  flex: 1;
-  min-width: 0;
-  padding: 2px 4px;
-}
-
-.routing-actions {
-  display: flex;
-  gap: 4px;
-}
-
-.routing-actions button {
-  flex: 1;
-}
-
-.routing-chart {
-  display: block;
-  width: 100%;
-  height: 150px;
-  margin-top: 8px;
-}
-
-.routing-legend {
-  display: flex;
-  gap: 10px;
-  margin: 2px 0 6px;
-  opacity: 0.8;
-}
-
-.routing-legend i {
-  display: inline-block;
-  width: 12px;
-  height: 2px;
-  margin-right: 4px;
-  vertical-align: middle;
-}
-
-.routing-stats {
-  display: grid;
-  grid-template-columns: auto 1fr auto 1fr;
-  gap: 2px 8px;
-}
-
-.routing-stats span {
-  opacity: 0.7;
-}
-
-.routing-stats b {
-  font-weight: 500;
-}
-
-.routing-warn {
-  margin-top: 6px;
-  color: #ff8a80;
-}
-
-.depth-legend.depth-legend--shifted {
-  left: 392px;
-}
-
-.depth-legend {
-  position: absolute;
-  left: 16px;
-  bottom: 16px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: rgba(17, 19, 24, 0.78);
-  color: #f5f7fa;
-  font-size: 13px;
-  line-height: 1.5;
-  z-index: 6;
-}
-
-.depth-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.gauge-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  opacity: 0.6;
-  font-variant-numeric: tabular-nums;
-}
-
-.gauge-row--reached {
-  opacity: 1;
-}
-
-.gauge-row .depth-swatch {
-  width: 10px;
-}
-
-.gauge-name {
-  flex: 1;
-}
-
-.gauge-elev {
-  width: 52px;
-  text-align: right;
-}
-
-.gauge-delta {
-  width: 48px;
-  text-align: right;
-}
-
-.depth-swatch {
-  width: 22px;
-  height: 12px;
-  border-radius: 2px;
-  border: 1px solid rgba(255, 255, 255, 0.35);
 }
 
 .pick-title {
