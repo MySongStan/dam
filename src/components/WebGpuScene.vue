@@ -50,6 +50,14 @@ import {
 } from '../lib/FloodRouting'
 import { ROUTING_CHART_COLORS, drawRoutingChart } from '../lib/FloodRoutingChart'
 import {
+  DEFAULT_DOWNSTREAM_FLOOD,
+  DOWNSTREAM_DEPTH_CLASSES,
+  centerlineFromStrip,
+  createDownstreamFlood,
+  type DownstreamFloodHandle
+} from '../lib/DownstreamFlood'
+import { drawDownstreamChart } from '../lib/DownstreamFloodChart'
+import {
   DEFAULT_SPILLWAY_HYDRAULICS,
   SPILLWAY_REGIME_LABELS,
   spillwayFlow,
@@ -202,6 +210,25 @@ const routingSpeed = ref(2)
 const routingRunning = ref(false)
 const routingCanvas = ref<HTMLCanvasElement | null>(null)
 const ROUTING_SPEEDS = [0.5, 1, 2, 4, 8]
+/** Downstream flood panel. */
+const downstreamOpen = ref(false)
+/** Whether the flood below the dam is drawn. */
+const downstreamShown = ref(false)
+/** Where the downstream discharge comes from: the spillway as it runs, or a figure set by hand. */
+const downstreamSource = ref<'linked' | 'manual'>('linked')
+const downstreamManualQ = ref(1500)
+const downstreamDepth = ref(false)
+const downstreamCanvas = ref<HTMLCanvasElement | null>(null)
+const downstreamStatus = ref({
+  building: false,
+  ready: false,
+  discharge: 0,
+  floodedArea: 0,
+  floodedDepth: 0,
+  maxRise: 0,
+  maxRiseAt: 0,
+  length: 0
+})
 const emptyRoutingStatus = () => ({
   active: false,
   finished: false,
@@ -354,6 +381,11 @@ let storageCurve: StorageCurve | null = null
 let routingStatusAge = Infinity
 /** Seconds since the spillway panel was last refreshed. */
 let spillwayStatusAge = Infinity
+/** Discharge through the spillway this frame, m³/s. */
+let spillwayDischargeNow = 0
+/** The flood below the dam; built the first time it is shown. */
+let downstreamFlood: DownstreamFloodHandle | null = null
+let downstreamBuild: Promise<DownstreamFloodHandle | null> | null = null
 let waterGauge: WaterLevelGaugeHandle | null = null
 /** Characteristic levels from the scene config; null uses placeholder levels. */
 let gaugeLevelsConfig: GaugeLevel[] | null = null
@@ -2417,6 +2449,153 @@ function updateRouting(dt: number) {
   if (routingOpen.value) drawRouting()
 }
 
+/** The river strip below the dam: the longest one that starts near the dam, below the pool. */
+function findDownstreamStrip(): THREE.Mesh | null {
+  if (!reservoirWater || !reservoirPool || !damBox) return null
+  const centre = damBox.getCenter(new THREE.Vector3())
+  const start = new THREE.Vector3()
+  let best: THREE.Mesh | null = null
+  let bestRows = 0
+  for (const mesh of reservoirWater.meshes) {
+    const position = mesh.geometry.getAttribute('position')
+    const rows = Math.floor(position.count / 5)
+    if (rows < 20 || rows <= bestRows) continue
+    mesh.updateWorldMatrix(true, false)
+    start.fromBufferAttribute(position, 2).applyMatrix4(mesh.matrixWorld)
+    if (start.y > reservoirPool.base - 5) continue
+    if (Math.hypot(start.x - centre.x, start.z - centre.z) > 2500) continue
+    best = mesh
+    bestRows = rows
+  }
+  return best
+}
+
+async function ensureDownstreamFlood(): Promise<DownstreamFloodHandle | null> {
+  if (downstreamFlood) return downstreamFlood
+  if (downstreamBuild) return downstreamBuild
+  const strip = findDownstreamStrip()
+  if (!strip || !renderer || !scene || !modelGroup || !reservoirPool) return null
+  const exclude: THREE.Object3D[] = [reservoirPool.root]
+  if (treeScatter) {
+    exclude.push(treeScatter.group)
+    if ('barkGroup' in treeScatter) exclude.push(treeScatter.barkGroup)
+  }
+  const water = reservoirWater
+  downstreamStatus.value.building = true
+  downstreamBuild = createDownstreamFlood({
+    renderer,
+    scene,
+    ground: modelGroup,
+    exclude,
+    sections: centerlineFromStrip(strip),
+    renderOrder: WATER_RENDER_ORDER + 10
+  })
+  const handle = await downstreamBuild
+  downstreamBuild = null
+  downstreamStatus.value.building = false
+  if (disposed || reservoirWater !== water || !scene) {
+    handle?.dispose()
+    return null
+  }
+  if (!handle) {
+    console.warn('下游淹没计算失败：没有找到坝下河道或地形读取失败。')
+    return null
+  }
+  scene.add(handle.object)
+  handle.showDepth = downstreamDepth.value
+  downstreamFlood = handle
+  console.info(`下游河道 ${strip.name}：${handle.sections.length} 个断面，长 ${(handle.stats.length / 1000).toFixed(1)} km`)
+  return handle
+}
+
+async function setDownstreamShown(value: boolean) {
+  downstreamShown.value = value
+  if (!value) {
+    if (downstreamFlood) downstreamFlood.visible = false
+    return
+  }
+  const handle = await ensureDownstreamFlood()
+  if (!handle) {
+    downstreamShown.value = false
+    return
+  }
+  handle.visible = downstreamShown.value
+  handle.discharge = downstreamTargetFlow()
+  handle.update(1)
+  refreshDownstreamStatus()
+}
+
+function setDownstreamDepth(value: boolean) {
+  downstreamDepth.value = value
+  if (downstreamFlood) downstreamFlood.showDepth = value
+}
+
+function toggleDownstreamPanel() {
+  downstreamOpen.value = !downstreamOpen.value
+  if (downstreamOpen.value) void nextTick(drawDownstream)
+}
+
+/** Discharge in the river below the dam: what the spillway lets through on top of the base flow, or the figure set by hand. */
+function downstreamTargetFlow(): number {
+  if (downstreamSource.value === 'manual') return downstreamManualQ.value
+  return DEFAULT_DOWNSTREAM_FLOOD.baseFlow + (spillway ? spillwayDischargeNow : 0)
+}
+
+function refreshDownstreamStatus() {
+  if (!downstreamFlood) return
+  const stats = downstreamFlood.stats
+  downstreamStatus.value = {
+    building: false,
+    ready: true,
+    discharge: stats.discharge,
+    floodedArea: stats.floodedArea,
+    floodedDepth: stats.floodedDepth,
+    maxRise: stats.maxRise,
+    maxRiseAt: stats.maxRiseAt,
+    length: stats.length
+  }
+  // The chart's canvas appears with the first figures, so it is drawn once it is there.
+  if (downstreamOpen.value) void nextTick(drawDownstream)
+}
+
+function drawDownstream() {
+  const canvas = downstreamCanvas.value
+  if (!canvas) return
+  if (!downstreamFlood) {
+    canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height)
+    return
+  }
+  drawDownstreamChart(canvas, {
+    chainages: downstreamFlood.sections.map((s) => s.chainage),
+    rises: downstreamFlood.rises
+  })
+}
+
+function updateDownstreamFlood(dt: number) {
+  if (!downstreamFlood || !downstreamShown.value) return
+  downstreamFlood.discharge = downstreamTargetFlow()
+  if (downstreamFlood.update(dt)) refreshDownstreamStatus()
+}
+
+/** Looks down the first few kilometres of the river below the dam. */
+async function flyToDownstream() {
+  const handle = downstreamFlood ?? (await ensureDownstreamFlood())
+  if (!handle) return
+  const sections = handle.sections
+  const at = (chainage: number) =>
+    sections.reduce((best, s) => (Math.abs(s.chainage - chainage) < Math.abs(best.chainage - chainage) ? s : best))
+  const from = at(300)
+  const to = at(2600)
+  const target = new THREE.Vector3((from.x + to.x) / 2, (from.surface + to.surface) / 2, (from.z + to.z) / 2)
+  const along = new THREE.Vector3(to.x - from.x, 0, to.z - from.z).normalize()
+  const position = target
+    .clone()
+    .addScaledVector(along, -1300)
+    .add(new THREE.Vector3(-along.z, 0, along.x).multiplyScalar(700))
+  position.y += 900
+  void animateCameraToView({ position, target }, 2.4)
+}
+
 /** Reservoir level now, metres; null until the dam and the water are known. */
 function reservoirLevelNow(): number | null {
   return reservoirPool ? reservoirPool.base + waterLevel.rise : null
@@ -2432,9 +2611,11 @@ function updateSpillwayHydraulics(dt: number) {
   const level = reservoirLevelNow()
   if (level === null || !reservoirPool) {
     spillway.flowShare = null
+    spillwayDischargeNow = 0
     return
   }
   const flow = spillwayFlow(spillwayHydraulics, level, spillway.gate)
+  spillwayDischargeNow = flow.discharge
   const fullest = spillwayFlow(spillwayHydraulics, reservoirPool.base + Math.max(reservoirPool.maxRise, 1), 1).discharge
   // Drawn on a softer curve than the discharge itself, so a modest flow still reads as one.
   spillway.flowShare = fullest > 0 ? Math.pow(flow.discharge / fullest, 0.6) : 0
@@ -4343,6 +4524,7 @@ async function initScene() {
         setSpill: (value: boolean, immediate = false) => setSpillwayOpen(value, immediate),
         get spillway() { return spillway },
         get gauge() { return waterGauge },
+        get downstream() { return downstreamFlood },
         get storage() { return floodStorageTable((reservoirPool?.maxRise ?? 0) + 8) },
         get weather() { return weather },
         get hdUpload() {
@@ -4418,6 +4600,7 @@ async function initScene() {
           if (reservoirWater) reservoirWater.update(dt)
           updateRouting(dt)
           updateWaterRise(dt)
+          updateDownstreamFlood(dt)
           waterGauge?.update(camera, renderer.domElement.clientHeight)
           if (volumeCloud) volumeCloud.update(dt, camera.position.y)
           if (cloudScreen) cloudScreen.update()
@@ -4543,6 +4726,9 @@ onBeforeUnmount(() => {
   floodRouting = null
   storageCurve = null
   routingRunning.value = false
+  downstreamFlood?.dispose()
+  downstreamFlood = null
+  downstreamShown.value = false
   if (reservoirWater) {
     reservoirWater.dispose()
     reservoirWater = null
@@ -4802,7 +4988,71 @@ onBeforeUnmount(() => {
         </div>
       </template>
     </div>
-    <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying" class="spill-panel">
+    <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying" class="right-dock">
+    <div class="spill-panel flood-panel">
+      <div class="spill-head">
+        <button type="button" class="flood-title" @click="toggleDownstreamPanel">
+          下游行洪淹没 {{ downstreamOpen ? '▾' : '▸' }}
+        </button>
+        <button
+          type="button"
+          class="spill-toggle"
+          :class="{ on: downstreamShown }"
+          :disabled="downstreamStatus.building"
+          @click="setDownstreamShown(!downstreamShown)"
+        >
+          {{ downstreamStatus.building ? '计算中…' : downstreamShown ? '隐藏' : '显示' }}
+        </button>
+      </div>
+      <template v-if="downstreamOpen">
+        <div class="spill-presets flood-source">
+          <button type="button" :class="{ on: downstreamSource === 'linked' }" @click="downstreamSource = 'linked'">
+            联动泄洪
+          </button>
+          <button type="button" :class="{ on: downstreamSource === 'manual' }" @click="downstreamSource = 'manual'">
+            指定流量
+          </button>
+        </div>
+        <label v-if="downstreamSource === 'manual'" class="spill-slider">
+          <span>流量</span>
+          <input v-model.number="downstreamManualQ" type="range" min="0" max="5000" step="50" />
+          <span class="spill-num flood-num">{{ downstreamManualQ }}</span>
+        </label>
+        <div v-else class="flood-note">泄洪洞泄量 + 河道基流 {{ DEFAULT_DOWNSTREAM_FLOOD.baseFlow }} m³/s</div>
+        <template v-if="downstreamStatus.ready && downstreamShown">
+          <div class="spill-row spill-q">
+            <span>下游流量</span><span>{{ downstreamStatus.discharge.toFixed(0) }} m³/s</span>
+          </div>
+          <div class="spill-row"><span>新增淹没面积</span><span>{{ downstreamStatus.floodedArea.toFixed(2) }} km²</span></div>
+          <div class="spill-row"><span>滩地最大水深</span><span>{{ downstreamStatus.floodedDepth.toFixed(1) }} m</span></div>
+          <div class="spill-row">
+            <span>最大水位涨幅</span>
+            <span>{{ downstreamStatus.maxRise.toFixed(1) }} m（{{ (downstreamStatus.maxRiseAt / 1000).toFixed(1) }} km）</span>
+          </div>
+          <div class="flood-chart-title">沿程水位涨幅（坝下 {{ (downstreamStatus.length / 1000).toFixed(1) }} km）</div>
+          <canvas ref="downstreamCanvas" class="flood-chart"></canvas>
+          <label class="flood-check">
+            <input
+              type="checkbox"
+              :checked="downstreamDepth"
+              @change="setDownstreamDepth(($event.target as HTMLInputElement).checked)"
+            />
+            按淹没水深着色
+          </label>
+          <div v-if="downstreamDepth" class="flood-legend">
+            <span v-for="item in DOWNSTREAM_DEPTH_CLASSES" :key="item.label">
+              <i :style="{ background: item.color }"></i>{{ item.label }}
+            </span>
+          </div>
+        </template>
+        <div v-else-if="!downstreamShown" class="flood-note">点“显示”计算坝下河道的淹没范围。</div>
+        <div class="spill-presets">
+          <button type="button" @click="flyToDownstream">查看下游</button>
+        </div>
+        <div class="flood-note">恒定均匀流逐断面估算；糙率、基流为占位值。</div>
+      </template>
+    </div>
+    <div class="spill-panel">
       <div class="spill-head">
         <span class="spill-title">泄洪洞闸门</span>
         <button type="button" class="spill-toggle" :class="{ on: spillwayOpen }" @click="setSpillwayOpen(!spillwayOpen)">
@@ -4839,6 +5089,7 @@ onBeforeUnmount(() => {
       <div class="spill-row"><span>堰顶以上水头</span><span>{{ spillwayStatus.head.toFixed(1) }} m</span></div>
       <div class="spill-row"><span>闸孔流速</span><span>{{ spillwayStatus.velocity.toFixed(1) }} m/s</span></div>
       <div class="spill-row"><span>流态</span><span>{{ spillwayStatus.regime }}</span></div>
+    </div>
     </div>
     <div
       v-if="!loading && !errorMessage && !sceneLoading && !introFlying"
@@ -4977,11 +5228,80 @@ onBeforeUnmount(() => {
   right: 104px;
 }
 
-.spill-panel {
+.right-dock {
   position: absolute;
   right: 16px;
   bottom: 52px;
   z-index: 21;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.flood-panel {
+  width: 270px !important;
+}
+
+.flood-title {
+  border: none !important;
+  padding: 0 !important;
+  font-weight: 500;
+}
+
+.flood-source button {
+  flex: 1;
+}
+
+.flood-num {
+  width: 40px;
+}
+
+.flood-note {
+  margin: 4px 0;
+  color: rgba(245, 247, 250, 0.6);
+  font-size: 11px;
+}
+
+.flood-chart-title {
+  margin-top: 6px;
+  color: rgba(245, 247, 250, 0.75);
+  font-size: 11px;
+}
+
+.flood-chart {
+  display: block;
+  width: 100%;
+  height: 96px;
+}
+
+.flood-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  cursor: pointer;
+}
+
+.flood-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin-top: 4px;
+  font-size: 11px;
+}
+
+.flood-legend i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 4px;
+  border-radius: 2px;
+  vertical-align: -1px;
+}
+
+.spill-panel {
+  position: relative;
   width: 230px;
   padding: 8px 10px;
   border: 1px solid rgba(158, 208, 255, 0.35);
