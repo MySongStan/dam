@@ -87,6 +87,13 @@
     "levelRiseSpeed": 3,
     "showDepth": true
   },
+  "spillway": {
+    "opening": 0,
+    "sillElevation": 2118,
+    "width": 8,
+    "gateHeight": 8,
+    "weirCoefficient": 0.36
+  },
   "waterGauge": {
     "visible": true,
     "levels": [

@@ -40,6 +40,12 @@ import { WEATHER_KINDS, createWeather, type WeatherHandle, type WeatherKind } fr
 import { weatherState } from '../lib/WeatherState'
 import { createSpillwayDischarge, type SpillwayDischargeHandle } from '../lib/SpillwayDischarge'
 import {
+  DEFAULT_SPILLWAY_HYDRAULICS,
+  SPILLWAY_REGIME_LABELS,
+  spillwayFlow,
+  type SpillwayHydraulicsParams
+} from '../lib/SpillwayHydraulics'
+import {
   createWaterLevelGauge,
   defaultGaugeLevels,
   type GaugeLevel,
@@ -173,6 +179,10 @@ const gaugeRows = ref<Array<{ id: string; name: string; elevation: number; color
 const nightMode = ref(false)
 /** Whether the spillway gate is open (or opening). */
 const spillwayOpen = ref(false)
+/** Gate opening asked for, percent. */
+const spillwayOpeningPct = ref(0)
+/** What the spillway is doing now, for the panel. */
+const spillwayStatus = ref({ gatePct: 0, discharge: 0, head: 0, velocity: 0, regime: SPILLWAY_REGIME_LABELS.closed })
 const weatherKind = ref<WeatherKind>('clear')
 
 const statsFps = ref('0')
@@ -297,6 +307,9 @@ let nightLights: NightLightsHandle | null = null
 let nightSky: ReturnType<typeof createNightSky> | null = null
 let weather: WeatherHandle | null = null
 let spillway: SpillwayDischargeHandle | null = null
+const spillwayHydraulics: SpillwayHydraulicsParams = { ...DEFAULT_SPILLWAY_HYDRAULICS }
+/** Seconds since the spillway panel was last refreshed. */
+let spillwayStatusAge = Infinity
 let waterGauge: WaterLevelGaugeHandle | null = null
 /** Characteristic levels from the scene config; null uses placeholder levels. */
 let gaugeLevelsConfig: GaugeLevel[] | null = null
@@ -1379,6 +1392,10 @@ function buildCurrentSceneConfig(): SceneConfig {
           showDepth: waterDepthShown.value
         }
       : undefined,
+    spillway: {
+      opening: spillwayOpeningPct.value / 100,
+      ...spillwayHydraulics
+    },
     waterGauge: {
       visible: gaugeShown.value,
       levels: (waterGauge?.levels ?? gaugeLevels()).map((level) => ({
@@ -1529,6 +1546,18 @@ function applySceneConfig(cfg: SceneConfig) {
       waterLevel.rise = Math.max(w.levelRise, 0)
       applyWaterRise()
     }
+  }
+
+  if (cfg.spillway) {
+    const sp = cfg.spillway
+    const positive = (value: unknown): value is number => typeof value === 'number' && value > 0
+    if (typeof sp.sillElevation === 'number' && Number.isFinite(sp.sillElevation)) {
+      spillwayHydraulics.sillElevation = sp.sillElevation
+    }
+    if (positive(sp.width)) spillwayHydraulics.width = sp.width
+    if (positive(sp.gateHeight)) spillwayHydraulics.gateHeight = sp.gateHeight
+    if (positive(sp.weirCoefficient)) spillwayHydraulics.weirCoefficient = sp.weirCoefficient
+    if (typeof sp.opening === 'number' && (sp.opening > 0 || spillway)) setSpillwayOpening(sp.opening, true, false)
   }
 
   if (cfg.waterGauge) {
@@ -2192,15 +2221,57 @@ function spillwayInView(): boolean {
 }
 
 function setSpillwayOpen(value: boolean, immediate = false) {
+  setSpillwayOpening(value ? 1 : 0, immediate)
+}
+
+/** Moves the gate to `share` of its full opening (0..1). */
+function setSpillwayOpening(share: number, immediate = false, flyTo = true) {
   ensureSpillway(true)
   if (!spillway) return
-  spillwayOpen.value = value
+  const value = THREE.MathUtils.clamp(Number.isFinite(share) ? share : 0, 0, 1)
+  const wasShut = spillway.opening <= 0 && spillway.gate <= 0
+  spillwayOpen.value = value > 0
+  spillwayOpeningPct.value = Math.round(value * 100)
   if (immediate) spillway.settle(value)
-  else spillway.open = value
+  else spillway.opening = value
+  spillwayStatusAge = Infinity
   // Opening the gate somewhere the camera cannot see would look like nothing happened.
-  if (value && !immediate && !spillwayInView()) {
+  if (flyTo && value > 0 && wasShut && !immediate && !spillwayInView()) {
     const view = spillwayView()
     if (view) void animateCameraToView(view, 2.6)
+  }
+}
+
+/** Reservoir level now, metres; null until the dam and the water are known. */
+function reservoirLevelNow(): number | null {
+  return reservoirPool ? reservoirPool.base + waterLevel.rise : null
+}
+
+/**
+ * Works out the discharge from the level and the gate as it stands, and has
+ * the water in the chute drawn to match. The most the chute is drawn with is
+ * the discharge with the gate fully open and the pool at its highest.
+ */
+function updateSpillwayHydraulics(dt: number) {
+  if (!spillway) return
+  const level = reservoirLevelNow()
+  if (level === null || !reservoirPool) {
+    spillway.flowShare = null
+    return
+  }
+  const flow = spillwayFlow(spillwayHydraulics, level, spillway.gate)
+  const fullest = spillwayFlow(spillwayHydraulics, reservoirPool.base + Math.max(reservoirPool.maxRise, 1), 1).discharge
+  // Drawn on a softer curve than the discharge itself, so a modest flow still reads as one.
+  spillway.flowShare = fullest > 0 ? Math.pow(flow.discharge / fullest, 0.6) : 0
+  spillwayStatusAge += dt
+  if (spillwayStatusAge < 0.1) return
+  spillwayStatusAge = 0
+  spillwayStatus.value = {
+    gatePct: Math.round(spillway.gate * 100),
+    discharge: flow.discharge,
+    head: flow.head,
+    velocity: flow.velocity,
+    regime: SPILLWAY_REGIME_LABELS[flow.regime]
   }
 }
 
@@ -4198,6 +4269,7 @@ async function initScene() {
                   Number(weatherState.night.value) * (1 - 0.55 * Number(weatherState.skyMist.value))
                 )
             )
+            updateSpillwayHydraulics(dt)
             spillway.update(dt, camera, renderer.domElement.clientHeight)
           }
           if (dxTerrainGrade) {
@@ -4287,6 +4359,7 @@ onBeforeUnmount(() => {
     spillway.dispose()
     spillway = null
     spillwayOpen.value = false
+    spillwayOpeningPct.value = 0
   }
   waterGauge?.dispose()
   waterGauge = null
@@ -4481,15 +4554,44 @@ onBeforeUnmount(() => {
     >
       {{ nightMode ? '切到白天' : '切到夜景' }}
     </button>
-    <button
-      v-if="!loading && !errorMessage && !sceneLoading && !introFlying"
-      type="button"
-      class="debug-toggle spill-toggle"
-      :class="{ on: spillwayOpen }"
-      @click="setSpillwayOpen(!spillwayOpen)"
-    >
-      {{ spillwayOpen ? '关闸停止泄洪' : '开闸泄洪' }}
-    </button>
+    <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying" class="spill-panel">
+      <div class="spill-head">
+        <span class="spill-title">泄洪洞闸门</span>
+        <button type="button" class="spill-toggle" :class="{ on: spillwayOpen }" @click="setSpillwayOpen(!spillwayOpen)">
+          {{ spillwayOpen ? '关闸' : '开闸泄洪' }}
+        </button>
+      </div>
+      <label class="spill-slider">
+        <span>开度</span>
+        <input
+          type="range"
+          min="0"
+          max="100"
+          step="5"
+          :value="spillwayOpeningPct"
+          @input="setSpillwayOpening(Number(($event.target as HTMLInputElement).value) / 100)"
+        />
+        <span class="spill-num">{{ spillwayOpeningPct }}%</span>
+      </label>
+      <div class="spill-presets">
+        <button
+          v-for="pct in [0, 25, 50, 75, 100]"
+          :key="pct"
+          type="button"
+          :class="{ on: spillwayOpeningPct === pct }"
+          @click="setSpillwayOpening(pct / 100)"
+        >
+          {{ pct }}
+        </button>
+      </div>
+      <div class="spill-row"><span>闸门实际开度</span><span>{{ spillwayStatus.gatePct }}%</span></div>
+      <div class="spill-row spill-q">
+        <span>泄量</span><span>{{ spillwayStatus.discharge.toFixed(0) }} m³/s</span>
+      </div>
+      <div class="spill-row"><span>堰顶以上水头</span><span>{{ spillwayStatus.head.toFixed(1) }} m</span></div>
+      <div class="spill-row"><span>闸孔流速</span><span>{{ spillwayStatus.velocity.toFixed(1) }} m/s</span></div>
+      <div class="spill-row"><span>流态</span><span>{{ spillwayStatus.regime }}</span></div>
+    </div>
     <div
       v-if="!loading && !errorMessage && !sceneLoading && !introFlying"
       class="weather-bar"
@@ -4626,13 +4728,88 @@ onBeforeUnmount(() => {
   right: 104px;
 }
 
-.spill-toggle {
+.spill-panel {
+  position: absolute;
+  right: 16px;
   bottom: 52px;
+  z-index: 21;
+  width: 230px;
+  padding: 8px 10px;
+  border: 1px solid rgba(158, 208, 255, 0.35);
+  border-radius: 4px;
+  background: rgba(17, 19, 24, 0.72);
+  color: #f5f7fa;
+  font: 12px 'Noto Sans SC', sans-serif;
+  font-variant-numeric: tabular-nums;
 }
 
-.spill-toggle.on {
+.spill-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.spill-title {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.spill-panel button {
+  padding: 3px 9px;
+  border: 1px solid rgba(158, 208, 255, 0.35);
+  border-radius: 3px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.spill-panel button.on {
   border-color: rgba(158, 208, 255, 0.8);
   background: rgba(40, 84, 130, 0.82);
+}
+
+.spill-slider {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.spill-slider input {
+  flex: 1;
+  min-width: 0;
+  accent-color: #6fb6ff;
+}
+
+.spill-num {
+  width: 34px;
+  text-align: right;
+}
+
+.spill-presets {
+  display: flex;
+  gap: 4px;
+  margin: 4px 0 6px;
+}
+
+.spill-presets button {
+  flex: 1;
+  padding: 2px 0;
+}
+
+.spill-row {
+  display: flex;
+  justify-content: space-between;
+  line-height: 1.6;
+  opacity: 0.85;
+}
+
+.spill-q {
+  font-size: 14px;
+  font-weight: 500;
+  opacity: 1;
+  color: #9ed0ff;
 }
 
 .weather-bar {

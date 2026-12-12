@@ -22,12 +22,20 @@ export interface SpillwayDischargeHandle {
   /** Everything drawn; add to the scene root (it is in world coordinates). */
   readonly object: THREE.Object3D
   readonly layout: SpillwayLayout
-  /** Whether the gate is open or opening. Set it to open or shut the gate. */
+  /** Whether the gate is open or opening. Setting it opens the gate fully or shuts it. */
   open: boolean
+  /** Opening the gate is moving to: 0 shut → 1 fully open. */
+  opening: number
   /** How far the gate is open now: 0 shut → 1 fully open. */
   readonly gate: number
-  /** Opens or shuts the gate at once, with the flow already settled. */
-  settle: (open: boolean) => void
+  /**
+   * Water the channel carries as a share of the most it is drawn with (0..1),
+   * from a hydraulic model that knows the head on the gate. Null draws it from
+   * the gate opening alone.
+   */
+  flowShare: number | null
+  /** Puts the gate at `opening` (or fully open / shut) at once, with the flow already settled. */
+  settle: (opening: boolean | number) => void
   /**
    * Radiance of a white matt surface in the open now, for the spray and mist,
    * which the scene's lights do not reach.
@@ -99,13 +107,24 @@ export function createSpillwayDischarge(
   object.add(flow.object, spray.object)
 
   const stripEnd = layout.tail[layout.tail.length - 1].along
-  let open = false
+  let opening = 0
   let gate = 0
+  let flowShare: number | null = null
   let front = FRONT_ESTABLISHED
   let jet = 0
   let flightFor = -1
 
-  const dischargeNow = () => THREE.MathUtils.lerp(SPILLWAY_IDLE, 1, THREE.MathUtils.smoothstep(gate, 0, 1))
+  const dischargeNow = () => {
+    const share = flowShare === null ? THREE.MathUtils.smoothstep(gate, 0, 1) : flowShare
+    return THREE.MathUtils.lerp(SPILLWAY_IDLE, 1, THREE.MathUtils.clamp(share, 0, 1))
+  }
+  const setOpening = (value: number) => {
+    const next = THREE.MathUtils.clamp(Number.isFinite(value) ? value : 0, 0, 1)
+    // A gate that was fully shut sends a new surge down the chute; one that
+    // is opened further while water is running does not.
+    if (next > 0 && opening <= 0 && gate <= 0) front = 0
+    opening = next
+  }
   const jetWanted = (discharge: number) =>
     front > layout.lip.along
       ? THREE.MathUtils.smoothstep(discharge, JET_START_DISCHARGE, JET_FULL_DISCHARGE)
@@ -128,21 +147,29 @@ export function createSpillwayDischarge(
     object,
     layout,
     get open() {
-      return open
+      return opening > 0
     },
     set open(value: boolean) {
-      if (value === open) return
-      open = value
-      // A gate that was fully shut sends a new surge down the chute; one that
-      // is opened again while still running does not.
-      if (open && gate <= 0) front = 0
+      setOpening(value ? 1 : 0)
+    },
+    get opening() {
+      return opening
+    },
+    set opening(value: number) {
+      setOpening(value)
     },
     get gate() {
       return gate
     },
+    get flowShare() {
+      return flowShare
+    },
+    set flowShare(value: number | null) {
+      flowShare = value === null || !Number.isFinite(value) ? null : value
+    },
     settle(value) {
-      open = value
-      gate = value ? 1 : 0
+      opening = THREE.MathUtils.clamp(typeof value === 'number' ? value : value ? 1 : 0, 0, 1)
+      gate = opening
       front = FRONT_ESTABLISHED
       jet = jetWanted(dischargeNow())
       write()
@@ -155,7 +182,9 @@ export function createSpillwayDischarge(
     },
     update(dt, camera, heightPx) {
       state.time.value = Number(state.time.value) + dt
-      gate = THREE.MathUtils.clamp(gate + (open ? dt / GATE_OPEN_SECONDS : -dt / GATE_SHUT_SECONDS), 0, 1)
+      // The gate travels at its own speed toward the opening asked for.
+      if (gate < opening) gate = Math.min(gate + dt / GATE_OPEN_SECONDS, opening)
+      else if (gate > opening) gate = Math.max(gate - dt / GATE_SHUT_SECONDS, opening)
       const discharge = dischargeNow()
       if (front < FRONT_ESTABLISHED) {
         // The surge travels with the water behind it.

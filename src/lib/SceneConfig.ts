@@ -92,6 +92,19 @@ export interface SceneConfig {
     /** Paint the raised pool by depth class. */
     showDepth?: boolean
   }
+  /** Gated intake of the spillway tunnel. */
+  spillway?: {
+    /** Gate opening, 0 shut → 1 fully open. */
+    opening?: number
+    /** Elevation of the intake sill, metres. */
+    sillElevation?: number
+    /** Clear width of the intake, metres. */
+    width?: number
+    /** Height of the opening with the gate fully raised, metres. */
+    gateHeight?: number
+    /** Discharge coefficient of the weir regime. */
+    weirCoefficient?: number
+  }
   /** Staff gauge in front of the dam, with the reservoir's characteristic levels. */
   waterGauge?: {
     visible?: boolean
