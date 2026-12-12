@@ -19,6 +19,7 @@
     "postprocessing": "^6.39.6",
     "three": "latest",
     "three-mesh-bvh": "^0.9.18",
+    "troika-three-text-webgpu": "file:vendor/troika-three-text-webgpu-0.1.0.tgz",
     "vue": "^3.5.0"
   },
   "devDependencies": {
