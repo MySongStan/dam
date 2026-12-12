@@ -243,6 +243,10 @@ export function createWaterLevelGauge(options: WaterLevelGaugeOptions): WaterLev
 
   const toCamera = new THREE.Vector3()
   const viewDir = new THREE.Vector3()
+  const right = new THREE.Vector3()
+  const up = new THREE.Vector3(0, 1, 0)
+  const facing = new THREE.Vector3()
+  const armTurn = new THREE.Matrix4()
 
   const update = (camera: THREE.PerspectiveCamera, heightPx: number) => {
     if (!group.visible || heightPx <= 0) return
@@ -252,6 +256,15 @@ export function createWaterLevelGauge(options: WaterLevelGaugeOptions): WaterLev
     const fade = 1 - THREE.MathUtils.smoothstep(toCamera.length(), FADE_START, FADE_END)
     // World metres per CSS pixel at the gauge.
     const metresPerPx = (2 * distance * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)) / heightPx
+    // Arms and labels turn about the post to stand out to the right on screen,
+    // so the two sides never fold onto each other seen edge-on.
+    right.setFromMatrixColumn(camera.matrixWorld, 0).setY(0)
+    if (right.lengthSq() < 1e-6) right.copy(across)
+    right.normalize()
+    facing.crossVectors(right, up)
+    armTurn.makeBasis(right, up, facing)
+    for (const mark of marks) mark.arm.quaternion.setFromRotationMatrix(armTurn)
+
     const place = (label: Text) => {
       label.visible = fade > 0.01
       label.scale.setScalar((label.userData.px as number) * metresPerPx)
@@ -264,7 +277,7 @@ export function createWaterLevelGauge(options: WaterLevelGaugeOptions): WaterLev
     for (const mark of marks) {
       const yAt = Math.max(mark.level.elevation, previous + minGap)
       previous = yAt
-      mark.label.position.copy(foot).addScaledVector(across, POST_WIDTH / 2 + ARM_LENGTH + 2).setY(yAt)
+      mark.label.position.copy(foot).addScaledVector(right, POST_WIDTH / 2 + ARM_LENGTH + 2).setY(yAt)
       place(mark.label)
       if (fade <= 0.01) continue
       const reached = waterElevation >= mark.level.elevation - 0.05
@@ -274,15 +287,16 @@ export function createWaterLevelGauge(options: WaterLevelGaugeOptions): WaterLev
     // Scale numbers thin out when they would crowd each other.
     const scaleStep = 10 / metresPerPx < SCALE_PX * 1.6 ? (20 / metresPerPx < SCALE_PX * 1.6 ? 50 : 20) : 10
     for (const label of scaleLabels) {
+      label.position.copy(foot).addScaledVector(right, -POST_WIDTH * 1.2).setY(label.position.y)
       place(label)
       label.visible &&= Math.round(label.position.y) % scaleStep === 0
       // Numbers under the water are dimmed.
       label.fillOpacity = fade * (label.position.y < waterElevation ? 0.45 : 1)
     }
 
-    waterLabel.position.copy(foot).addScaledVector(across, -POST_WIDTH * 2.5).setY(waterElevation)
+    waterLabel.position.copy(foot).addScaledVector(right, -POST_WIDTH * 2.5).setY(waterElevation)
     // Clear of the scale numbers.
-    waterLabel.position.addScaledVector(across, -SCALE_PX * 4 * metresPerPx)
+    waterLabel.position.addScaledVector(right, -SCALE_PX * 4 * metresPerPx)
     place(waterLabel)
     waterLabel.fillOpacity = fade
   }

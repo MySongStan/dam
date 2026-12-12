@@ -112,6 +112,50 @@ export function floodSpillLevelAt(x: number, z: number): number {
   return spill >= NEVER ? Infinity : base + spill
 }
 
+/** Water surface area and stored volume of the pool at a series of levels. */
+export interface FloodStorageTable {
+  /** Pool levels (world height), ascending, evenly spaced. */
+  levels: number[]
+  /** Water surface area at each level, m². */
+  areas: number[]
+  /** Volume stored above the river level at the dam, m³. */
+  volumes: number[]
+}
+
+/**
+ * Reads the level-area-volume curve of the pool off the baked field: the area
+ * at a level is every cell the pool reaches by then, and the volume is the
+ * area summed up the levels. Volumes count from the river surface at the dam
+ * (the field's base), the level the scene's reservoir starts at. `rise` is the
+ * highest level to tabulate above the base, `step` the spacing, in metres.
+ * Null before the field is baked.
+ */
+export function floodStorageTable(rise: number, step = 0.5): FloodStorageTable | null {
+  if (!spillField || !(rise > 0)) return null
+  const { data, cell, base } = spillField
+  const count = Math.ceil(rise / step) + 1
+  // How many cells first go under in each band of `step`.
+  const firstWet = new Float64Array(count)
+  for (let i = 0; i < data.length; i++) {
+    const spill = data[i]
+    if (spill >= NEVER) continue
+    const band = Math.max(Math.ceil(spill / step), 0)
+    if (band < count) firstWet[band] += 1
+  }
+  const levels: number[] = []
+  const areas: number[] = []
+  const volumes: number[] = []
+  let wet = 0
+  for (let k = 0; k < count; k++) {
+    wet += firstWet[k]
+    const area = wet * cell * cell
+    levels.push(base + k * step)
+    areas.push(area)
+    volumes.push(k === 0 ? 0 : volumes[k - 1] + ((areas[k - 1] + area) / 2) * step)
+  }
+  return { levels, areas, volumes }
+}
+
 export function floodSurfaceAt(x: number, z: number): number {
   const level = Number(poolLevel.value)
   if (!spillField || level < -1e6) return -Infinity

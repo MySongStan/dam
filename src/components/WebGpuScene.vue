@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // First, before the atmosphere library loads: see the file.
 import '../lib/IdleCallbackDeadline'
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import * as THREE from 'three/webgpu'
 import { ACESFilmicToneMapping } from 'three/webgpu'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
@@ -26,7 +26,7 @@ import {
   type ReservoirPoolInfo,
   type ReservoirWaterHandle
 } from '../lib/ReservoirWater'
-import { bakeFloodField, floodSpillLevelAt, floodSurfaceAt } from '../lib/ReservoirFlood'
+import { bakeFloodField, floodSpillLevelAt, floodStorageTable, floodSurfaceAt } from '../lib/ReservoirFlood'
 import { createTerrainCollision, type TerrainCollisionHandle } from '../lib/TerrainCollision'
 import {
   createNightLights,
@@ -39,6 +39,16 @@ import { collectPavements } from '../lib/RoadHighlight'
 import { WEATHER_KINDS, createWeather, type WeatherHandle, type WeatherKind } from '../lib/Weather'
 import { weatherState } from '../lib/WeatherState'
 import { createSpillwayDischarge, type SpillwayDischargeHandle } from '../lib/SpillwayDischarge'
+import {
+  DISPATCH_LABELS,
+  FLOOD_PRESETS,
+  createFloodRouting,
+  createStorageCurve,
+  type DispatchMode,
+  type FloodRoutingHandle,
+  type StorageCurve
+} from '../lib/FloodRouting'
+import { ROUTING_CHART_COLORS, drawRoutingChart } from '../lib/FloodRoutingChart'
 import {
   DEFAULT_SPILLWAY_HYDRAULICS,
   SPILLWAY_REGIME_LABELS,
@@ -181,6 +191,35 @@ const nightMode = ref(false)
 const spillwayOpen = ref(false)
 /** Gate opening asked for, percent. */
 const spillwayOpeningPct = ref(0)
+/** Flood routing panel. */
+const routingOpen = ref(false)
+const routingPresetId = ref('design')
+const routingMode = ref<DispatchMode>('auto')
+/** Where the routing starts: the flood-limit level, or wherever the pool stands. */
+const routingStart = ref<'floodLimit' | 'current'>('floodLimit')
+/** Hours of flood time per second. */
+const routingSpeed = ref(2)
+const routingRunning = ref(false)
+const routingCanvas = ref<HTMLCanvasElement | null>(null)
+const ROUTING_SPEEDS = [0.5, 1, 2, 4, 8]
+const emptyRoutingStatus = () => ({
+  active: false,
+  finished: false,
+  hour: 0,
+  duration: 0,
+  level: 0,
+  inflow: 0,
+  outflow: 0,
+  opening: 0,
+  peakInflow: 0,
+  peakOutflow: 0,
+  maxLevel: 0,
+  maxLevelHour: 0,
+  /** Highest level the scene's water can show. */
+  shownLimit: 0,
+  checkLevel: Infinity
+})
+const routingStatus = ref(emptyRoutingStatus())
 /** What the spillway is doing now, for the panel. */
 const spillwayStatus = ref({ gatePct: 0, discharge: 0, head: 0, velocity: 0, regime: SPILLWAY_REGIME_LABELS.closed })
 const weatherKind = ref<WeatherKind>('clear')
@@ -308,6 +347,11 @@ let nightSky: ReturnType<typeof createNightSky> | null = null
 let weather: WeatherHandle | null = null
 let spillway: SpillwayDischargeHandle | null = null
 const spillwayHydraulics: SpillwayHydraulicsParams = { ...DEFAULT_SPILLWAY_HYDRAULICS }
+let floodRouting: FloodRoutingHandle | null = null
+/** Level-volume curve of the pool; built from the flood field when first needed. */
+let storageCurve: StorageCurve | null = null
+/** Seconds since the routing panel was last refreshed. */
+let routingStatusAge = Infinity
 /** Seconds since the spillway panel was last refreshed. */
 let spillwayStatusAge = Infinity
 let waterGauge: WaterLevelGaugeHandle | null = null
@@ -1145,6 +1189,7 @@ async function prepareReservoirFlood() {
 /** Fill the reservoir from where it stands to the full pool. */
 function playWaterRise() {
   if (!reservoirWater || reservoirWater.maxLevelRise <= 0) return
+  pauseRouting()
   if (waterLevel.rise >= reservoirWater.maxLevelRise - 0.01) waterLevel.rise = 0
   waterRiseGoal = reservoirWater.maxLevelRise
   applyWaterRise()
@@ -1156,6 +1201,7 @@ function pauseWaterRise() {
 }
 
 function resetWaterRise() {
+  pauseRouting()
   waterRiseGoal = null
   waterLevel.rise = 0
   applyWaterRise()
@@ -2240,6 +2286,135 @@ function setSpillwayOpening(share: number, immediate = false, flyTo = true) {
     const view = spillwayView()
     if (view) void animateCameraToView(view, 2.6)
   }
+}
+
+function gaugeLevelOf(id: string): number | null {
+  return (waterGauge?.levels ?? gaugeLevels()).find((level) => level.id === id)?.elevation ?? null
+}
+
+function ensureStorageCurve(): StorageCurve | null {
+  if (storageCurve) return storageCurve
+  if (!reservoirPool || !damBox) return null
+  // Up to the dam crest: the pool sheet is drawn only to a little under it, but the routing may go higher.
+  const table = floodStorageTable(Math.max(damBox.max.y - reservoirPool.base, reservoirPool.maxRise))
+  if (!table || table.levels.length < 2) return null
+  storageCurve = createStorageCurve(table)
+  return storageCurve
+}
+
+/** Starts the routing of the chosen flood, or carries on with a paused one. */
+function startRouting() {
+  if (floodRouting && !floodRouting.state.finished) {
+    routingRunning.value = true
+    return
+  }
+  const curve = ensureStorageCurve()
+  const preset = FLOOD_PRESETS.find((item) => item.id === routingPresetId.value)
+  if (!curve || !preset || !reservoirPool) return
+  const floodLimit = gaugeLevelOf('floodLimit') ?? reservoirPool.base + reservoirPool.maxRise * 0.8
+  const startLevel = routingStart.value === 'floodLimit' ? floodLimit : reservoirPool.base + waterLevel.rise
+  waterRiseGoal = null
+  floodRouting = createFloodRouting({
+    preset,
+    curve,
+    hydraulics: spillwayHydraulics,
+    startLevel,
+    floodLimit
+  })
+  showRoutingLevel(startLevel)
+  routingRunning.value = true
+  routingStatusAge = Infinity
+  // The gate's work is the point of the exercise; have the spillway built.
+  ensureSpillway(true)
+}
+
+function pauseRouting() {
+  routingRunning.value = false
+}
+
+function resetRouting() {
+  routingRunning.value = false
+  floodRouting = null
+  routingStatus.value = emptyRoutingStatus()
+  drawRouting()
+}
+
+function toggleRoutingPanel() {
+  routingOpen.value = !routingOpen.value
+  if (routingOpen.value) void nextTick(drawRouting)
+}
+
+/** Puts the scene's water at `level`, as far as the pool sheet goes. */
+function showRoutingLevel(level: number) {
+  if (!reservoirPool) return
+  waterLevel.rise = Math.max(level - reservoirPool.base, 0)
+  applyWaterRise()
+}
+
+function drawRouting() {
+  const canvas = routingCanvas.value
+  if (!canvas) return
+  const ctx = canvas.getContext('2d')
+  if (!floodRouting || !reservoirPool || !damBox) {
+    ctx?.clearRect(0, 0, canvas.width, canvas.height)
+    return
+  }
+  const state = floodRouting.state
+  const marks = [
+    { id: 'floodLimit', label: '汛限' },
+    { id: 'design', label: '设计' },
+    { id: 'check', label: '校核' },
+    { id: 'crest', label: '坝顶' }
+  ].flatMap(({ id, label }) => {
+    const level = (waterGauge?.levels ?? gaugeLevels()).find((item) => item.id === id)
+    return level ? [{ level: level.elevation, color: level.color, label }] : []
+  })
+  const first = state.samples[0]?.level ?? state.level
+  drawRoutingChart(canvas, {
+    preset: floodRouting.preset,
+    samples: state.samples,
+    hour: state.hour,
+    levelMin: Math.floor(Math.min(first, state.level) - 3),
+    levelMax: Math.ceil(Math.max(damBox.max.y, state.maxLevel) + 1),
+    marks
+  })
+}
+
+function updateRouting(dt: number) {
+  if (!floodRouting) return
+  if (routingRunning.value) {
+    const mode = routingMode.value
+    // A real gate moves in minutes, at once on the scale of a flood played
+    // hours to the second, so the gate is put where the routing has it.
+    floodRouting.step(dt * routingSpeed.value, mode, spillway?.opening ?? 0)
+    const state = floodRouting.state
+    if (spillway && (Math.abs(spillway.gate - state.opening) > 0.002 || spillway.opening !== spillway.gate)) {
+      setSpillwayOpening(state.opening, true, false)
+    }
+    showRoutingLevel(state.level)
+    if (state.finished) routingRunning.value = false
+  }
+  routingStatusAge += dt
+  if (routingStatusAge < 0.1) return
+  routingStatusAge = 0
+  const state = floodRouting.state
+  routingStatus.value = {
+    active: true,
+    finished: state.finished,
+    hour: state.hour,
+    duration: floodRouting.preset.duration,
+    level: state.level,
+    inflow: state.inflow,
+    outflow: state.outflow,
+    opening: state.opening,
+    peakInflow: state.peakInflow,
+    peakOutflow: state.peakOutflow,
+    maxLevel: state.maxLevel,
+    maxLevelHour: state.maxLevelHour,
+    shownLimit: reservoirPool ? reservoirPool.base + reservoirPool.maxRise : Infinity,
+    checkLevel: gaugeLevelOf('check') ?? Infinity
+  }
+  if (routingOpen.value) drawRouting()
 }
 
 /** Reservoir level now, metres; null until the dam and the water are known. */
@@ -4168,6 +4343,7 @@ async function initScene() {
         setSpill: (value: boolean, immediate = false) => setSpillwayOpen(value, immediate),
         get spillway() { return spillway },
         get gauge() { return waterGauge },
+        get storage() { return floodStorageTable((reservoirPool?.maxRise ?? 0) + 8) },
         get weather() { return weather },
         get hdUpload() {
           return {
@@ -4240,6 +4416,7 @@ async function initScene() {
           promoteHiResIfNeeded()
           hdTextureUploader?.update()
           if (reservoirWater) reservoirWater.update(dt)
+          updateRouting(dt)
           updateWaterRise(dt)
           waterGauge?.update(camera, renderer.domElement.clientHeight)
           if (volumeCloud) volumeCloud.update(dt, camera.position.y)
@@ -4363,6 +4540,9 @@ onBeforeUnmount(() => {
   }
   waterGauge?.dispose()
   waterGauge = null
+  floodRouting = null
+  storageCurve = null
+  routingRunning.value = false
   if (reservoirWater) {
     reservoirWater.dispose()
     reservoirWater = null
@@ -4554,6 +4734,74 @@ onBeforeUnmount(() => {
     >
       {{ nightMode ? '切到白天' : '切到夜景' }}
     </button>
+    <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying && waterRiseMax > 0" class="routing-panel">
+      <div class="routing-head">
+        <button type="button" class="routing-title" @click="toggleRoutingPanel">
+          调洪演算 {{ routingOpen ? '▾' : '▸' }}
+        </button>
+        <span v-if="routingStatus.active" class="routing-clock">
+          {{ routingStatus.hour.toFixed(1) }} / {{ routingStatus.duration }} h{{ routingRunning ? '' : routingStatus.finished ? ' 已结束' : ' 暂停' }}
+        </span>
+      </div>
+      <template v-if="routingOpen">
+        <div class="routing-controls">
+          <label>
+            <span>来水</span>
+            <select v-model="routingPresetId" :disabled="routingStatus.active && !routingStatus.finished">
+              <option v-for="item in FLOOD_PRESETS" :key="item.id" :value="item.id">
+                {{ item.name }} · 洪峰 {{ item.peak }}
+              </option>
+            </select>
+          </label>
+          <label>
+            <span>调度</span>
+            <select v-model="routingMode">
+              <option v-for="(label, id) in DISPATCH_LABELS" :key="id" :value="id">{{ label }}</option>
+            </select>
+          </label>
+          <label>
+            <span>起调</span>
+            <select v-model="routingStart" :disabled="routingStatus.active && !routingStatus.finished">
+              <option value="floodLimit">汛限水位</option>
+              <option value="current">当前水位</option>
+            </select>
+          </label>
+          <label>
+            <span>速度</span>
+            <select v-model.number="routingSpeed">
+              <option v-for="speed in ROUTING_SPEEDS" :key="speed" :value="speed">1 秒 = {{ speed }} 小时</option>
+            </select>
+          </label>
+        </div>
+        <div class="routing-actions">
+          <button type="button" :disabled="routingRunning" @click="startRouting">
+            {{ routingStatus.active && !routingStatus.finished ? '继续' : '开始演算' }}
+          </button>
+          <button type="button" :disabled="!routingRunning" @click="pauseRouting">暂停</button>
+          <button type="button" :disabled="!routingStatus.active" @click="resetRouting">重置</button>
+        </div>
+        <canvas ref="routingCanvas" class="routing-chart"></canvas>
+        <div class="routing-legend">
+          <span><i :style="{ background: ROUTING_CHART_COLORS.inflow }"></i>入库流量</span>
+          <span><i :style="{ background: ROUTING_CHART_COLORS.outflow }"></i>出库流量</span>
+          <span><i :style="{ background: ROUTING_CHART_COLORS.level }"></i>库水位（右轴）</span>
+        </div>
+        <div v-if="routingStatus.active" class="routing-stats">
+          <span>库水位</span><b>{{ routingStatus.level.toFixed(2) }} m</b>
+          <span>闸门开度</span><b>{{ (routingStatus.opening * 100).toFixed(0) }}%</b>
+          <span>入库</span><b>{{ routingStatus.inflow.toFixed(0) }} m³/s</b>
+          <span>出库</span><b>{{ routingStatus.outflow.toFixed(0) }} m³/s</b>
+          <span>入库洪峰</span><b>{{ routingStatus.peakInflow.toFixed(0) }} m³/s</b>
+          <span>最大下泄</span><b>{{ routingStatus.peakOutflow.toFixed(0) }} m³/s</b>
+          <span>最高水位</span><b>{{ routingStatus.maxLevel.toFixed(2) }} m</b>
+          <span>削峰率</span>
+          <b>{{ routingStatus.peakInflow > 0 ? Math.round((1 - routingStatus.peakOutflow / routingStatus.peakInflow) * 100) : 0 }}%</b>
+        </div>
+        <div v-if="routingStatus.active && routingStatus.maxLevel > routingStatus.checkLevel" class="routing-warn">
+          最高水位超过校核洪水位{{ routingStatus.maxLevel > routingStatus.shownLimit ? `；画面水面最高只显示到 ${routingStatus.shownLimit.toFixed(1)} m` : '' }}
+        </div>
+      </template>
+    </div>
     <div v-if="!loading && !errorMessage && !sceneLoading && !introFlying" class="spill-panel">
       <div class="spill-head">
         <span class="spill-title">泄洪洞闸门</span>
@@ -4674,6 +4922,7 @@ onBeforeUnmount(() => {
     <div
       v-if="!loading && !errorMessage && !sceneLoading && !introFlying && waterDepthShown && waterRiseShown > 0"
       class="depth-legend"
+      :class="{ 'depth-legend--shifted': waterRiseMax > 0 && routingOpen }"
     >
       <div class="pick-title">淹没水深</div>
       <div v-for="item in FLOOD_DEPTH_CLASSES" :key="item.label" class="depth-row">
@@ -5135,6 +5384,129 @@ onBeforeUnmount(() => {
   line-height: 1.5;
   pointer-events: none;
   z-index: 5;
+}
+
+.routing-panel {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  z-index: 21;
+  width: 360px;
+  padding: 8px 10px;
+  border: 1px solid rgba(158, 208, 255, 0.35);
+  border-radius: 4px;
+  background: rgba(17, 19, 24, 0.78);
+  color: #f5f7fa;
+  font: 12px 'Noto Sans SC', sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+
+.routing-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.routing-panel button,
+.routing-panel select {
+  padding: 3px 8px;
+  border: 1px solid rgba(158, 208, 255, 0.35);
+  border-radius: 3px;
+  background: rgba(17, 19, 24, 0.6);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.routing-panel button:disabled,
+.routing-panel select:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.routing-panel .routing-title {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.routing-clock {
+  color: #9ed0ff;
+}
+
+.routing-controls {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 8px;
+  margin: 8px 0 6px;
+}
+
+.routing-controls label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.routing-controls select {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 4px;
+}
+
+.routing-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.routing-actions button {
+  flex: 1;
+}
+
+.routing-chart {
+  display: block;
+  width: 100%;
+  height: 150px;
+  margin-top: 8px;
+}
+
+.routing-legend {
+  display: flex;
+  gap: 10px;
+  margin: 2px 0 6px;
+  opacity: 0.8;
+}
+
+.routing-legend i {
+  display: inline-block;
+  width: 12px;
+  height: 2px;
+  margin-right: 4px;
+  vertical-align: middle;
+}
+
+.routing-stats {
+  display: grid;
+  grid-template-columns: auto 1fr auto 1fr;
+  gap: 2px 8px;
+}
+
+.routing-stats span {
+  opacity: 0.7;
+}
+
+.routing-stats b {
+  font-weight: 500;
+}
+
+.routing-warn {
+  margin-top: 6px;
+  color: #ff8a80;
+}
+
+.depth-legend.depth-legend--shifted {
+  left: 392px;
 }
 
 .depth-legend {
