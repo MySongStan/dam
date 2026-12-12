@@ -176,6 +176,15 @@ export default defineConfig({
   resolve: {
     dedupe: ['three']
   },
+  // troika-three-text-webgpu ships functions to its worker as source text; lowering
+  // class fields would leave them calling a `__publicField` helper the worker lacks.
+  // Every WebGPU browser runs ES2022 as is.
+  optimizeDeps: {
+    esbuildOptions: { target: 'es2022' }
+  },
+  build: {
+    target: 'es2022'
+  },
   server: {
     port: 5175,
     // Allow Vite internals to read the out-of-repo dirs if needed.

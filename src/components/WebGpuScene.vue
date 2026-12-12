@@ -26,7 +26,7 @@ import {
   type ReservoirPoolInfo,
   type ReservoirWaterHandle
 } from '../lib/ReservoirWater'
-import { bakeFloodField, floodSurfaceAt } from '../lib/ReservoirFlood'
+import { bakeFloodField, floodSpillLevelAt, floodSurfaceAt } from '../lib/ReservoirFlood'
 import { createTerrainCollision, type TerrainCollisionHandle } from '../lib/TerrainCollision'
 import {
   createNightLights,
@@ -39,6 +39,12 @@ import { collectPavements } from '../lib/RoadHighlight'
 import { WEATHER_KINDS, createWeather, type WeatherHandle, type WeatherKind } from '../lib/Weather'
 import { weatherState } from '../lib/WeatherState'
 import { createSpillwayDischarge, type SpillwayDischargeHandle } from '../lib/SpillwayDischarge'
+import {
+  createWaterLevelGauge,
+  defaultGaugeLevels,
+  type GaugeLevel,
+  type WaterLevelGaugeHandle
+} from '../lib/WaterLevelGauge'
 import { SunGlareNode } from '../lib/SunGlareNode'
 import { createBacklightVeil, type BacklightVeilHandle } from '../lib/BacklightVeil'
 import { createCloudMirror, type CloudMirrorHandle } from '../lib/CloudMirror'
@@ -157,6 +163,12 @@ const waterRiseMax = ref(0)
 const waterRising = ref(false)
 /** Whether the raised pool is painted by depth class. */
 const waterDepthShown = ref(true)
+/** Whether the staff gauge with the characteristic levels is shown. */
+const gaugeShown = ref(true)
+/** Current water elevation (metres), for the panel; null until the dam is known. */
+const waterElevationShown = ref<number | null>(null)
+/** Characteristic levels with how far the water is from each, for the panel. */
+const gaugeRows = ref<Array<{ id: string; name: string; elevation: number; color: string; delta: number }>>([])
 /** Whether the scene is switched to its night view. */
 const nightMode = ref(false)
 /** Whether the spillway gate is open (or opening). */
@@ -285,6 +297,9 @@ let nightLights: NightLightsHandle | null = null
 let nightSky: ReturnType<typeof createNightSky> | null = null
 let weather: WeatherHandle | null = null
 let spillway: SpillwayDischargeHandle | null = null
+let waterGauge: WaterLevelGaugeHandle | null = null
+/** Characteristic levels from the scene config; null uses placeholder levels. */
+let gaugeLevelsConfig: GaugeLevel[] | null = null
 /** The water strip that runs down the spillway chute, and the concrete it runs in. */
 const SPILLWAY_WATER_NAME = 'SM_MSSK_Water_023'
 const SPILLWAY_STRUCTURE_NAME = 'SM_MSSK_LSB_01_002'
@@ -888,6 +903,114 @@ function applyWaterRise() {
   }
   waterRiseShown.value = waterLevel.rise
   waterRising.value = waterRiseGoal !== null
+  syncWaterGauge()
+}
+
+const GAUGE_FONT_URL = `${import.meta.env.BASE_URL}fonts/NotoSansSC-Gauge.woff`
+const GAUGE_LEVEL_COLORS: Record<string, string> = {
+  dead: '#8d9aa6',
+  floodLimit: '#4fc3f7',
+  normal: '#66bb6a',
+  design: '#ffa726',
+  check: '#ef5350',
+  crest: '#e0e0e0'
+}
+
+function gaugeLevels(): GaugeLevel[] {
+  if (!reservoirPool || !damBox) return []
+  const defaults = defaultGaugeLevels(reservoirPool.base, reservoirPool.base + reservoirPool.maxRise, damBox.max.y)
+  if (!gaugeLevelsConfig) return defaults
+  return gaugeLevelsConfig.map((level) => ({
+    ...level,
+    color: level.color || GAUGE_LEVEL_COLORS[level.id] || '#e0e0e0'
+  }))
+}
+
+/**
+ * Where the staff gauge stands: in the water in front of the dam's upstream
+ * face, at the spot nearest the middle of the dam that the reservoir covers
+ * even at its lowest level, then a little further out into the water.
+ * Returns the foot of the post and the horizontal direction toward the dam.
+ */
+function findGaugeSite(): { foot: THREE.Vector3; towardDam: THREE.Vector3 } | null {
+  if (!reservoirPool || !damBox) return null
+  const centre = damBox.getCenter(new THREE.Vector3())
+  const wet = (x: number, z: number) => floodSpillLevelAt(x, z) <= reservoirPool!.base + 1
+  const reach = 400
+  const step = 4
+  let best: THREE.Vector3 | null = null
+  let bestDistance = Infinity
+  for (let x = damBox.min.x - reach; x <= damBox.max.x + reach; x += step) {
+    for (let z = damBox.min.z - reach; z <= damBox.max.z + reach; z += step) {
+      if (!wet(x, z)) continue
+      const distance = Math.hypot(x - centre.x, z - centre.z)
+      if (distance < bestDistance) {
+        bestDistance = distance
+        best = new THREE.Vector3(x, 0, z)
+      }
+    }
+  }
+  if (!best) return null
+  const towardDam = new THREE.Vector3(centre.x - best.x, 0, centre.z - best.z).normalize()
+  // Out of the toe of the face, into open water.
+  const foot = best.clone()
+  for (let i = 0; i < 6; i++) {
+    const next = foot.clone().addScaledVector(towardDam, -step)
+    if (!wet(next.x, next.z)) break
+    foot.copy(next)
+  }
+  foot.y = reservoirPool.base
+  return { foot, towardDam }
+}
+
+/** Builds the staff gauge once the flood field says where the water reaches. */
+function buildWaterGauge() {
+  if (!scene || !reservoirPool || !damBox) return
+  const site = findGaugeSite()
+  waterGauge?.dispose()
+  waterGauge = null
+  if (!site) {
+    console.warn('未找到坝前水域，水位标尺不显示。')
+    return
+  }
+  const floor = terrainCollision?.floorAt(site.foot.x, site.foot.z) ?? -Infinity
+  waterGauge = createWaterLevelGauge({
+    anchor: site.foot,
+    downstream: site.towardDam,
+    upstreamOffset: 0,
+    bottom: Math.floor(Math.min(Number.isFinite(floor) ? floor : reservoirPool.base, reservoirPool.base)) - 2,
+    crest: damBox.max.y,
+    levels: gaugeLevels(),
+    fontUrl: GAUGE_FONT_URL,
+    renderOrder: WATER_RENDER_ORDER + 20
+  })
+  waterGauge.visible = gaugeShown.value
+  scene.add(waterGauge.object)
+  syncWaterGauge()
+}
+
+function syncWaterGauge() {
+  if (!reservoirPool) {
+    waterElevationShown.value = null
+    gaugeRows.value = []
+    return
+  }
+  const elevation = reservoirPool.base + waterLevel.rise
+  waterGauge?.setWaterLevel(elevation)
+  waterElevationShown.value = elevation
+  const levels = waterGauge?.levels ?? gaugeLevels()
+  gaugeRows.value = levels.map((level) => ({ ...level, delta: elevation - level.elevation }))
+}
+
+function setGaugeShown(value: boolean) {
+  gaugeShown.value = value
+  if (waterGauge) waterGauge.visible = value
+}
+
+function setGaugeLevels(levels: GaugeLevel[] | null) {
+  gaugeLevelsConfig = levels
+  waterGauge?.setLevels(gaugeLevels())
+  syncWaterGauge()
 }
 
 /** What the flood field needs, once the dam and the water have found each other. */
@@ -968,6 +1091,8 @@ function keepCameraAboveGround() {
 function bindDamToWater() {
   if (!damBox || !reservoirWater) return
   reservoirPool = reservoirWater.setDam(damBox)
+  waterGauge?.dispose()
+  waterGauge = null
   applyWaterRise()
 }
 
@@ -1000,6 +1125,7 @@ async function prepareReservoirFlood() {
     return
   }
   water.floodReady = true
+  buildWaterGauge()
   applyWaterRise()
 }
 
@@ -1253,6 +1379,15 @@ function buildCurrentSceneConfig(): SceneConfig {
           showDepth: waterDepthShown.value
         }
       : undefined,
+    waterGauge: {
+      visible: gaugeShown.value,
+      levels: (waterGauge?.levels ?? gaugeLevels()).map((level) => ({
+        id: level.id,
+        name: level.name,
+        elevation: level.elevation,
+        color: level.color
+      }))
+    },
     dxTerrain: dx
       ? {
           strength: Number(dx.params.strength.value),
@@ -1393,6 +1528,22 @@ function applySceneConfig(cfg: SceneConfig) {
     if (typeof w.levelRise === 'number' && waterRiseGoal === null) {
       waterLevel.rise = Math.max(w.levelRise, 0)
       applyWaterRise()
+    }
+  }
+
+  if (cfg.waterGauge) {
+    const g = cfg.waterGauge
+    if (typeof g.visible === 'boolean') setGaugeShown(g.visible)
+    if (Array.isArray(g.levels)) {
+      const levels = g.levels
+        .filter((level) => level && typeof level.name === 'string' && Number.isFinite(level.elevation))
+        .map((level, i) => ({
+          id: typeof level.id === 'string' ? level.id : `level${i}`,
+          name: level.name,
+          elevation: level.elevation,
+          color: typeof level.color === 'string' ? level.color : ''
+        }))
+      setGaugeLevels(levels.length ? levels : null)
     }
   }
 
@@ -3187,6 +3338,11 @@ function setupDebugPanel() {
     waterFolder.add({ play: playWaterRise }, 'play').name('播放水位上涨')
     waterFolder.add({ pause: pauseWaterRise }, 'pause').name('暂停上涨')
     waterFolder.add({ reset: resetWaterRise }, 'reset').name('水位复位')
+    waterFolder
+      .add(gaugeShown, 'value')
+      .name('水位标尺')
+      .listen()
+      .onChange((value: boolean) => setGaugeShown(value))
   }
 
   if (roadHighlight) {
@@ -3940,6 +4096,7 @@ async function initScene() {
         setNight: (value: boolean) => setNightMode(value),
         setSpill: (value: boolean, immediate = false) => setSpillwayOpen(value, immediate),
         get spillway() { return spillway },
+        get gauge() { return waterGauge },
         get weather() { return weather },
         get hdUpload() {
           return {
@@ -4013,6 +4170,7 @@ async function initScene() {
           hdTextureUploader?.update()
           if (reservoirWater) reservoirWater.update(dt)
           updateWaterRise(dt)
+          waterGauge?.update(camera, renderer.domElement.clientHeight)
           if (volumeCloud) volumeCloud.update(dt, camera.position.y)
           if (cloudScreen) cloudScreen.update()
           if (backlightVeil) backlightVeil.update(camera, dt)
@@ -4130,6 +4288,8 @@ onBeforeUnmount(() => {
     spillway = null
     spillwayOpen.value = false
   }
+  waterGauge?.dispose()
+  waterGauge = null
   if (reservoirWater) {
     reservoirWater.dispose()
     reservoirWater = null
@@ -4384,6 +4544,16 @@ onBeforeUnmount(() => {
           <span>已上涨</span>
           <span>{{ waterRiseShown.toFixed(1) }} / {{ waterRiseMax.toFixed(0) }} m</span>
         </div>
+        <div v-if="waterElevationShown !== null" class="pick-row">
+          <span>当前水位</span>
+          <span>{{ waterElevationShown.toFixed(1) }} m</span>
+        </div>
+        <div v-for="row in gaugeRows" :key="row.id" class="gauge-row" :class="{ 'gauge-row--reached': row.delta >= -0.05 }">
+          <span class="depth-swatch" :style="{ background: row.color }"></span>
+          <span class="gauge-name">{{ row.name }}</span>
+          <span class="gauge-elev">{{ row.elevation.toFixed(1) }}</span>
+          <span class="gauge-delta">{{ row.delta >= 0 ? '+' : '' }}{{ row.delta.toFixed(1) }}</span>
+        </div>
         <div class="tower-actions">
           <button type="button" :disabled="waterRising" @click="playWaterRise">水位上涨</button>
           <button type="button" :disabled="!waterRising" @click="pauseWaterRise">暂停</button>
@@ -4392,6 +4562,9 @@ onBeforeUnmount(() => {
         <div class="tower-actions">
           <button type="button" @click="setWaterDepthShown(!waterDepthShown)">
             水深分级：{{ waterDepthShown ? '开' : '关' }}
+          </button>
+          <button type="button" @click="setGaugeShown(!gaugeShown)">
+            水位标尺：{{ gaugeShown ? '开' : '关' }}
           </button>
         </div>
       </template>
@@ -4804,6 +4977,37 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.gauge-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  opacity: 0.6;
+  font-variant-numeric: tabular-nums;
+}
+
+.gauge-row--reached {
+  opacity: 1;
+}
+
+.gauge-row .depth-swatch {
+  width: 10px;
+}
+
+.gauge-name {
+  flex: 1;
+}
+
+.gauge-elev {
+  width: 52px;
+  text-align: right;
+}
+
+.gauge-delta {
+  width: 48px;
+  text-align: right;
 }
 
 .depth-swatch {

@@ -92,6 +92,12 @@ export interface SceneConfig {
     /** Paint the raised pool by depth class. */
     showDepth?: boolean
   }
+  /** Staff gauge in front of the dam, with the reservoir's characteristic levels. */
+  waterGauge?: {
+    visible?: boolean
+    /** Characteristic levels; absolute elevations in metres. */
+    levels?: Array<{ id: string; name: string; elevation: number; color?: string }>
+  }
   dxTerrain?: {
     strength?: number
     warmth?: number

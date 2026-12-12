@@ -87,6 +87,17 @@
     "levelRiseSpeed": 3,
     "showDepth": true
   },
+  "waterGauge": {
+    "visible": true,
+    "levels": [
+      { "id": "dead", "name": "死水位", "elevation": 2148.0, "color": "#8d9aa6" },
+      { "id": "floodLimit", "name": "汛限水位", "elevation": 2186.5, "color": "#4fc3f7" },
+      { "id": "normal", "name": "正常蓄水位", "elevation": 2191.5, "color": "#66bb6a" },
+      { "id": "design", "name": "设计洪水位", "elevation": 2196.0, "color": "#ffa726" },
+      { "id": "check", "name": "校核洪水位", "elevation": 2199.0, "color": "#ef5350" },
+      { "id": "crest", "name": "坝顶高程", "elevation": 2207.5, "color": "#e0e0e0" }
+    ]
+  },
   "dxTerrain": {
     "strength": 1,
     "warmth": 0,

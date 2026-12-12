@@ -98,6 +98,20 @@ let spillField: {
  * World height of the pool's surface over (x, z), or -Infinity where the pool,
  * at its current level, does not reach.
  */
+/**
+ * Lowest pool level (world height) at which the pool reaches (x, z), or
+ * Infinity where it never does or the field is not baked.
+ */
+export function floodSpillLevelAt(x: number, z: number): number {
+  if (!spillField) return Infinity
+  const { data, minX, minZ, cell, width, height, base } = spillField
+  const ix = Math.floor((x - minX) / cell)
+  const iz = Math.floor((z - minZ) / cell)
+  if (ix < 0 || iz < 0 || ix >= width || iz >= height) return Infinity
+  const spill = data[iz * width + ix]
+  return spill >= NEVER ? Infinity : base + spill
+}
+
 export function floodSurfaceAt(x: number, z: number): number {
   const level = Number(poolLevel.value)
   if (!spillField || level < -1e6) return -Infinity
