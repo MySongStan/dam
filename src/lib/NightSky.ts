@@ -176,8 +176,14 @@ const MILKY_WAY_STARS = 2
  * background. Clouds and mist are drawn over it elsewhere.
  */
 export function createNightSky() {
-  /** 0 by day, 1 in full night. */
+  /** 0 by day, 1 in full night: the glow of the night sky, the moon and its haze. */
   const amount = uniform(0)
+  /**
+   * How far the stars and the Milky Way are out, as a share of `amount`. The
+   * glow of the sky takes over from the dusk as the sun goes down; the stars
+   * only come out once it is properly dark.
+   */
+  const stars = uniform(1)
   /**
    * The north pole of the sky, unit length: the moon's face and its lit side
    * are set square to it, so both turn through the night as the real ones do.
@@ -332,7 +338,7 @@ export function createNightSky() {
       .mul(alongBand)
       .toVar()
 
-    const stars = starLayer(direction, STARS_FAINT, milkyWay.mul(MILKY_WAY_STARS))
+    const starLight = starLayer(direction, STARS_FAINT, milkyWay.mul(MILKY_WAY_STARS))
       .add(starLayer(direction, STARS_MEDIUM, float(0)))
       .add(starLayer(direction, STARS_BRIGHT, float(0)))
 
@@ -340,10 +346,12 @@ export function createNightSky() {
       .add(moonHaze)
       .mul(behindMoon)
       .add(moonDisc)
-      .add(vec3(...MILKY_WAY_COLOR).mul(milkyWay.mul(MILKY_WAY_RADIANCE)).add(stars).mul(starry))
+      .add(
+        vec3(...MILKY_WAY_COLOR).mul(milkyWay.mul(MILKY_WAY_RADIANCE)).add(starLight).mul(starry.mul(stars))
+      )
     // By day this is nothing at all, whatever the terms above come to.
     return amount.greaterThan(0).select(night.mul(amount), vec3(0))
   })()
 
-  return { node, amount, pole: skyPole, setPhase }
+  return { node, amount, stars, pole: skyPole, setPhase }
 }

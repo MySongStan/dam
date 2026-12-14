@@ -417,12 +417,22 @@ let weatherBase: {
 let weatherTouched = false
 /** Share of direct sunlight the weather lets through. */
 let weatherSun = 1
+/** 0 by day, 1 once the dusk has gone from the sky: what the night switch goes by. */
+let darkness = 0
 /** Sway of the leaves in a gale, in metres at the tip of a sprig. */
 const TREE_GALE_SWAY = 0.32
 /** Moonlight: a dim sky fill and a dim direction, so the land keeps its shape at night. */
 let nightFill: THREE.HemisphereLight | null = null
 let moonLight: THREE.DirectionalLight | null = null
 const NIGHT_FILL_INTENSITY = 0.1
+/**
+ * Sine of the sun's elevation at which the light of the night starts to come
+ * in, and at which all of it is there. It starts with the sun still a little
+ * above the horizon, where the daylight is already going fast, and is whole
+ * well before the last of the dusk has gone from the sky.
+ */
+const NIGHT_LIGHT_START_SIN_ELEVATION = 0.1
+const NIGHT_LIGHT_FULL_SIN_ELEVATION = -0.03
 /** Moonlight and sky glow on a white surface that faces the moon, before it is eased. */
 const NIGHT_AMBIENT = new THREE.Color(0.17, 0.25, 0.44)
 const nightAmbient = new THREE.Color()
@@ -2651,10 +2661,19 @@ function applySunIntensity() {
     .set(0, 1, 0)
     .transformDirection(atmosphereContext.matrixWorldToECEF.value as THREE.Matrix4)
     .dot(atmosphereContext.sunDirectionECEF.value as THREE.Vector3)
-  // Night comes on between sunset and the end of dusk; the lamps are lit a
-  // little before the sun is down.
-  const night = 1 - THREE.MathUtils.smoothstep(sinElevation, -0.14, -0.01)
-  if (nightSky) nightSky.amount.value = night
+  // The light of the night (the glow of its sky, the moon, the fill on the
+  // ground) takes over from the daylight as that goes, so dusk is never darker
+  // than the night after it. The stars wait until it is properly dark; the
+  // lamps are lit a little before the sun is down.
+  const night =
+    1 -
+    THREE.MathUtils.smoothstep(sinElevation, NIGHT_LIGHT_FULL_SIN_ELEVATION, NIGHT_LIGHT_START_SIN_ELEVATION)
+  const starsOut = 1 - THREE.MathUtils.smoothstep(sinElevation, -0.14, -0.01)
+  darkness = starsOut
+  if (nightSky) {
+    nightSky.amount.value = night
+    nightSky.stars.value = night > 1e-4 ? Math.min(starsOut / night, 1) : 0
+  }
   if (nightFill) nightFill.intensity = night * NIGHT_FILL_INTENSITY
   // The moon stands opposite the sun whatever its phase, so there is one in
   // every night: it rises as the sun sets, is highest at midnight and sets at
@@ -3460,7 +3479,7 @@ function syncUiState() {
   time.day = atmosphereDayOfYear
   // Night is whenever it is dark, however the clock got there; the night switch
   // then goes back to the hour it was last left in daylight.
-  nightMode.value = Number(weatherState.night.value) > 0.5
+  nightMode.value = darkness > 0.5
   time.night = nightMode.value
   season.id = seasonCycle.season
   season.followsDate = linkSeasonToDay
