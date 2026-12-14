@@ -14,6 +14,7 @@ import {
   length,
   max,
   normalLocal,
+  normalWorld,
   positionGeometry,
   uv,
   varying,
@@ -62,6 +63,45 @@ const leafSkyFill = uniform(new THREE.Color(0, 0, 0))
 export function setLeafSkyFill(fill: THREE.Color) {
   ;(leafSkyFill.value as THREE.Color).copy(fill)
 }
+
+/**
+ * Light the sunlit ground throws back up, as a fraction of the albedo. It
+ * reaches what the sky does not: the underside of a crown and the trunk.
+ */
+const leafGroundBounce = uniform(new THREE.Color(0, 0, 0))
+
+export function setLeafGroundBounce(bounce: THREE.Color) {
+  ;(leafGroundBounce.value as THREE.Color).copy(bounce)
+}
+
+/** How much of the sky's fill the underside of a crown gets, against its top. */
+const LEAF_FILL_UNDERSIDE = 0.6
+/**
+ * How far the fill sees past the crown's own darkening. The inside of a crown
+ * and the base of a sprig are painted dark into the leaf colour; in the sun
+ * that gives the crown depth, but in shade, with only the fill to light it,
+ * the same darkening takes the far side of a tree down to black. 0 leaves it
+ * as painted, 1 would light the inside like the outside.
+ */
+const LEAF_FILL_OCCLUSION_RELIEF = 0.3
+/**
+ * Sunlight that comes through the crown and out of its far side, as a share
+ * of the backlight radiance. Unlike the glow seen when looking into the sun,
+ * this does not depend on where the camera is.
+ */
+const LEAF_THROUGH = 0.3
+/**
+ * Bark's share of the sky's fill and of the light off the ground. A trunk
+ * stands under its own crown, so little of the sky reaches it and most of its
+ * light in shade comes up off the sunlit ground: strong on a clear day, nearly
+ * gone under cloud, when the needles around it are dark too. The ground's share
+ * is well over 1 because bark is tinted dark (so that a trunk in the sun is
+ * not a bright line) and would be black next to its own needles without it.
+ */
+const BARK_SKY_SHARE = 0.9
+const BARK_GROUND_SHARE = 6.5
+
+export const barkShadeLight = leafSkyFill.mul(BARK_SKY_SHARE).add(leafGroundBounce.mul(BARK_GROUND_SHARE))
 
 /**
  * Sky sheen for Lambert leaves: radiance added regardless of albedo. It stands
@@ -330,6 +370,7 @@ export function applySeasonLeafColor(
   let crownOcclusion: LooseNode = null
   let crownShade: LooseNode = float(1)
   let skyFacing: LooseNode = float(1)
+  let groundFacing: LooseNode = float(0)
   // Snow lies on what looks up. The meshlet crowns carry normals that point
   // out from the middle of the crown, so this is the top of a crown against
   // its underside; on plain cards it is the card's own facing.
@@ -358,7 +399,9 @@ export function applySeasonLeafColor(
     crownShade = varying(
       mix(vec3(0.95, 0.98, 1.03), vec3(1.02, 1.01, 0.97), h).mul(occlusion).mul(sprig)
     )
-    skyFacing = varying(mix(float(0.45), float(1), normalLocal.y.mul(0.5).add(0.5).saturate()))
+    const up = normalLocal.y.mul(0.5).add(0.5).saturate()
+    skyFacing = varying(mix(float(LEAF_FILL_UNDERSIDE), float(1), up))
+    groundFacing = varying(float(1).sub(up))
     // Less reaches the cards deep inside, under the boughs above them.
     snowExposure = varying(
       facingUp.mul(mix(float(SNOW_INSIDE), float(1), smoothstep(0.1, 0.85, outward)))
@@ -504,8 +547,17 @@ export function applySeasonLeafColor(
     const forward = saturate(view.dot(leafBacklightDirection))
     const sss = pow(forward, 4).mul(0.35).add(pow(forward, 16).mul(0.4))
     // Lambert leaves take no light from the sky environment: this fill is all
-    // the light a crown has in shadow, so it follows which way a face looks.
-    const lit = leafColor.rgb.mul(leafBacklightRadiance.mul(sss).add(leafSkyFill.mul(skyFacing)))
+    // the light a crown has in shadow, so it follows which way a face looks:
+    // the sky from above, the lit ground from below.
+    const ambient: LooseNode = leafSkyFill.mul(skyFacing).add(leafGroundBounce.mul(groundFacing))
+    const fill: LooseNode = crownOcclusion
+      ? ambient.mul(pow(max(crownOcclusion, 0.05), -LEAF_FILL_OCCLUSION_RELIEF))
+      : ambient
+    // The side of a crown turned from the sun still has the sun in it: what
+    // came through the needles. Strongest straight opposite the sun.
+    const away = saturate(normalWorld.dot(leafBacklightDirection).negate().mul(0.5).add(0.5))
+    const through = away.mul(away).mul(LEAF_THROUGH)
+    const lit = leafColor.rgb.mul(leafBacklightRadiance.mul(sss.add(through)).add(fill))
     if (!options.sheen) return lit
     const sheen: LooseNode = crownOcclusion ? leafSkySheen.mul(crownOcclusion) : leafSkySheen
     return lit.add(sheen)

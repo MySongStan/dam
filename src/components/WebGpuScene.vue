@@ -90,6 +90,7 @@ import {
   SEASONS,
   seasonCycle,
   setLeafBacklight,
+  setLeafGroundBounce,
   setLeafSkyFill,
   setLeafSkySheen,
   setTreeSeason,
@@ -493,6 +494,7 @@ let heightFog: HeightFog | null = null
 const sunDirectionWorld = new THREE.Vector3()
 const leafBacklightColor = new THREE.Color()
 const leafFillColor = new THREE.Color()
+const leafBounceColor = new THREE.Color()
 /** Full-daylight sky sheen on the (Lambert) canopy; see setLeafSkySheen. */
 const LEAF_SHEEN = new THREE.Color(0.0062, 0.0066, 0.0066)
 const leafSheenColor = new THREE.Color()
@@ -2727,8 +2729,10 @@ function applySunIntensity() {
     const day = (heightFog.params.daylight.value as number) * weatherSun
     setLeafBacklight(sunDirectionWorld, leafBacklightColor.setRGB(0.16, 0.13, 0.08).multiplyScalar(day))
     setLeafSkyFill(
-      leafFillColor.setRGB(0.075, 0.09, 0.11).multiplyScalar(heightFog.params.daylight.value as number)
+      leafFillColor.setRGB(0.095, 0.112, 0.135).multiplyScalar(heightFog.params.daylight.value as number)
     )
+    // The ground only throws light back while the sun is on it.
+    setLeafGroundBounce(leafBounceColor.setRGB(0.036, 0.032, 0.022).multiplyScalar(day))
     setLeafSkySheen(leafSheenColor.copy(LEAF_SHEEN).multiplyScalar(day))
   }
 }

@@ -7,6 +7,7 @@ import {
   normalViewGeometry,
   float,
   length,
+  materialColor,
   mix,
   positionLocal,
   positionWorld,
@@ -19,6 +20,7 @@ import {
 import { thinFoliagePlacements, type FoliagePlacement } from './FoliagePoints'
 import {
   applySeasonLeafColor,
+  barkShadeLight,
   leafDropped,
   measureLeafLuminance,
   setSeasonLeafMeanLuminance,
@@ -260,6 +262,8 @@ function makeBarkMaterial(source: THREE.Material): THREE.MeshStandardNodeMateria
   material.roughness = 1
   material.transparent = false
   material.depthWrite = true
+  // The environment gives a trunk next to nothing; this is its light out of the sun.
+  material.emissiveNode = materialColor.rgb.mul(barkShadeLight)
   return material
 }
 
