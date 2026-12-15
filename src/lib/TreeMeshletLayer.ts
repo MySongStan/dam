@@ -1,5 +1,5 @@
 import * as THREE from 'three/webgpu'
-import { Billboard, Tree } from '@dgreenheck/ez-tree'
+import { Tree } from '@dgreenheck/ez-tree'
 import {
   Fn,
   attribute,
@@ -19,6 +19,22 @@ import {
 } from 'three/tsl'
 import { thinFoliagePlacements, type FoliagePlacement } from './FoliagePoints'
 import {
+  FAR_FADE_WIDTH,
+  LEAF_DISTANT_DETAIL,
+  LEAF_DISTANT_DISTANCE,
+  LEAF_DISTANT_HYSTERESIS,
+  LEAF_FAR_DETAIL,
+  LEAF_FAR_END,
+  LEAF_NEAR_DETAIL,
+  LEAF_NEAR_DISTANCE,
+  LEAF_NEAR_HYSTERESIS,
+  TREE_FIELD_SEED,
+  TREE_FIELD_SPECIES,
+  TREE_PLACEMENT_MIN_SPACING,
+  buildTreeSpeciesPlan,
+  treeSizeJitter
+} from './TreeFieldShared'
+import {
   applySeasonLeafColor,
   barkShadeLight,
   leafDropped,
@@ -32,55 +48,12 @@ import {
 /**
  * Hybrid tree field for MeshletDrawingPipeline:
  * - Bark: FrontSide InstancedMesh → meshlet LOD/cull (one shared geometry per species).
- * - Leaves: intentionally meshlet-incompatible (DoubleSide + nodes) so they stay on
- *   the standard path. Near = mid leaf cards; far = ez-tree Billboard.Single impostor
- *   (same as TreeScatterLayer) so the canopy never drops out at range.
+ * - Leaves: same canopy LODs as TreeScatterLayer (TreeFieldShared), on the standard
+ *   path so DoubleSide + nodes stay meshlet-incompatible.
  */
 
-interface SpeciesDef {
-  preset: string
-  weight: number
-  leafLift: THREE.Color
-  evergreen?: boolean
-}
-
-const SPECIES: SpeciesDef[] = [
-  {
-    preset: 'Pine Large',
-    weight: 0.64,
-    evergreen: true,
-    leafLift: new THREE.Color(1.0, 1.1, 0.95)
-  },
-  {
-    preset: 'Pine Medium',
-    weight: 0.26,
-    evergreen: true,
-    leafLift: new THREE.Color(1.02, 1.08, 0.96)
-  },
-  {
-    // Last entry takes the remainder, so this stays a sparse accent.
-    preset: 'Oak Medium',
-    weight: 0.1,
-    leafLift: new THREE.Color(1.0, 1.06, 0.95)
-  }
-]
-
-const PLACEMENT_MIN_SPACING = 8.5
-/** Metres: below → mid leaf cards; above → ez-tree billboard impostor. */
-const LEAF_NEAR_DISTANCE = 800
-const LEAF_NEAR_HYSTERESIS = 80
-/**
- * Far → distant impostor. Past ~2 km a tree is a few pixels tall, and the far
- * cards turn into micro-triangles: drawing a quarter of them was ~30% of the
- * frame in the overview, so the distant level keeps the coverage with fewer,
- * bigger cards.
- */
-const LEAF_DISTANT_DISTANCE = 1600
-const LEAF_DISTANT_HYSTERESIS = 120
-/** Distant canopies are dropped past this (fading over FAR_FADE_WIDTH); the photo terrain carries the forest there. */
-const LEAF_FAR_END = 6000
-/** Far impostors shrink to the ground over this last stretch instead of popping out. */
-const FAR_FADE_WIDTH = 600
+const SPECIES = TREE_FIELD_SPECIES
+const PLACEMENT_MIN_SPACING = TREE_PLACEMENT_MIN_SPACING
 /** Shrink steps across the fade band; matrices are rewritten only when a step changes. */
 const FAR_FADE_STEPS = 16
 /** Instances are ordered front to back in rings this wide (metres). */
@@ -225,28 +198,6 @@ function mulberry32(seed: number): () => number {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296
   }
-}
-
-function shuffle<T>(items: T[], random: () => number): T[] {
-  for (let i = items.length - 1; i > 0; i--) {
-    const j = Math.floor(random() * (i + 1))
-    ;[items[i], items[j]] = [items[j], items[i]]
-  }
-  return items
-}
-
-function buildSpeciesPlan(count: number, random: () => number): number[] {
-  const plan: number[] = []
-  let assigned = 0
-  for (let i = 0; i < SPECIES.length; i++) {
-    const speciesCount =
-      i === SPECIES.length - 1
-        ? count - assigned
-        : Math.max(0, Math.round(count * SPECIES[i].weight))
-    assigned += speciesCount
-    for (let j = 0; j < speciesCount; j++) plan.push(i)
-  }
-  return shuffle(plan, random)
 }
 
 function makeBarkMaterial(source: THREE.Material): THREE.MeshStandardNodeMaterial {
@@ -469,10 +420,10 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
 
   const sourceCount = rawPlacements.length
   const placements = thinFoliagePlacements(rawPlacements, PLACEMENT_MIN_SPACING)
-  const random = mulberry32(20261203)
+  const random = mulberry32(TREE_FIELD_SEED)
   // Separate stream, so the colour variation does not reshuffle tree sizes.
   const variationRandom = mulberry32(0x5eed7ee5)
-  const speciesPlan = buildSpeciesPlan(placements.length, random)
+  const speciesPlan = buildTreeSpeciesPlan(placements.length, random)
 
   const runtime: TreeMeshletRuntimeParams = {
     visible: initialVisible,
@@ -522,39 +473,16 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
     ensureNormalAttribute(barkGeometry.branches)
     barkGeometry.leaves.dispose()
 
-    const leafNearGeometry = host.createGeometry({
-      sectionStride: 3,
-      segmentFactor: 0.55,
-      leafStride: 3,
-      leafScale: 1.7
-    })
+    const leafNearGeometry = host.createGeometry(LEAF_NEAR_DETAIL)
     leafNearGeometry.branches.dispose()
     ensureNormalAttribute(leafNearGeometry.leaves)
 
-    // Same family as TreeScatterLayer far LOD: ez-tree billboard with real leaf UVs.
-    // A bare PlaneGeometry + atlas map alpha-tests to empty (looked like "leaves vanish").
-    // Double cards keep the canopy readable from grazing angles at range.
-    const leafFarGeometry = host.createGeometry({
-      sectionStride: 16,
-      segmentFactor: 0.18,
-      leafStride: 28,
-      leafScale: 3.6,
-      billboard: Billboard.Double
-    })
+    // Shared far / distant details (TreeFieldShared): Double billboards with real leaf UVs.
+    const leafFarGeometry = host.createGeometry(LEAF_FAR_DETAIL)
     leafFarGeometry.branches.dispose()
     ensureNormalAttribute(leafFarGeometry.leaves)
 
-    // An eighth of the far-level card count at 1.45x the size. Card area per
-    // tree falls with each level (near ≈ 8 layers of cards over the crown,
-    // far ≈ 4, distant ≈ 2.5): scaling area up to match the count, as before,
-    // kept the fill cost of every level the same and made far crowns bulge.
-    const leafDistantGeometry = host.createGeometry({
-      sectionStride: 16,
-      segmentFactor: 0.18,
-      leafStride: 112,
-      leafScale: 5.2,
-      billboard: Billboard.Double
-    })
+    const leafDistantGeometry = host.createGeometry(LEAF_DISTANT_DETAIL)
     leafDistantGeometry.branches.dispose()
     ensureNormalAttribute(leafDistantGeometry.leaves)
 
@@ -670,9 +598,8 @@ export function createTreeMeshlet(options: TreeMeshletOptions): TreeMeshletHandl
 
     for (let i = 0; i < list.length; i++) {
       const placement = list[i]
-      // Per-tree size jitter (0.8–1.2) so the stand is not a uniform carpet.
-      const sizeJitter = 0.8 + random() * 0.4
-      const baseScale = placement.scale.clone().multiplyScalar(sizeJitter)
+      // Per-tree size jitter so the stand is not a uniform carpet.
+      const baseScale = placement.scale.clone().multiplyScalar(treeSizeJitter(random))
       positions.push(placement.position.clone())
       quaternions.push(placement.quaternion.clone())
       baseScales.push(baseScale)

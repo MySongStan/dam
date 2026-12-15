@@ -50,6 +50,8 @@ export interface TreeGpuCullOptions {
   speciesCount: number
   lodCount: number
   lodDistances: number[]
+  /** Metres; trees at or beyond this are culled (no LOD bucket). */
+  farEnd?: number
   buckets: TreeGpuBucketTarget[]
 }
 
@@ -85,10 +87,12 @@ export function createTreeGpuCull(options: TreeGpuCullOptions): TreeGpuCullHandl
     lodDistances,
     buckets
   } = options
+  const farEnd = options.farEnd ?? Number.POSITIVE_INFINITY
 
   const count = species.length
   const bucketCount = speciesCount * lodCount
-  if (count === 0 || buckets.length !== bucketCount) return null
+  if (count === 0 || buckets.length !== bucketCount || lodCount < 1) return null
+  if (lodDistances.length < lodCount) return null
   if (
     positions.length < count * 3 ||
     radii.length < count ||
@@ -144,6 +148,7 @@ export function createTreeGpuCull(options: TreeGpuCullOptions): TreeGpuCullHandl
   const planeUniforms = planeValues.map((plane) => uniform(plane))
   const cameraPosUniform = uniform(new THREE.Vector3())
   const lodDistUniforms = lodDistances.map((d) => uniform(d))
+  const farEndUniform = uniform(farEnd)
 
   const sharedMatrix = outMatrixAttr as unknown as THREE.InstancedBufferAttribute
   for (let b = 0; b < bucketCount; b++) {
@@ -202,30 +207,31 @@ export function createTreeGpuCull(options: TreeGpuCullOptions): TreeGpuCullHandl
 
       If(culled.equal(int(0)), () => {
         const dist = float(center.distance(cameraPosUniform)).toVar('dist')
-        const lod = int(0).toVar('lod')
-        if (lodCount > 1) {
-          If(dist.greaterThanEqual(lodDistUniforms[1]), () => {
-            lod.assign(int(1))
-          })
-        }
-        if (lodCount > 2) {
-          If(dist.greaterThanEqual(lodDistUniforms[2]), () => {
-            lod.assign(int(2))
-          })
-        }
-
-        const speciesId = speciesNode.element(i).toVar('speciesId')
-        const bucket = speciesId.mul(uint(lodCount)).add(uint(lod)).toVar('bucket')
-        const slot = atomicAdd(counterNode.element(bucket), uint(1)).toVar('slot')
-        const matrix = sourceMatrixNode.element(i).toVar('matrix')
-
-        for (let b = 0; b < bucketCount; b++) {
-          If(bucket.equal(uint(b)), () => {
-            If(slot.lessThan(uint(capacityConsts[b])), () => {
-              outMatrixNode.element(uint(offsets[b]).add(slot)).assign(matrix)
+        If(dist.greaterThanEqual(farEndUniform), () => {
+          culled.assign(int(1))
+        })
+        If(culled.equal(int(0)), () => {
+          const lod = int(0).toVar('lod')
+          // Cascading thresholds: same order as CPU assignLOD (higher distance wins).
+          for (let level = 1; level < lodCount; level++) {
+            If(dist.greaterThanEqual(lodDistUniforms[level]), () => {
+              lod.assign(int(level))
             })
-          })
-        }
+          }
+
+          const speciesId = speciesNode.element(i).toVar('speciesId')
+          const bucket = speciesId.mul(uint(lodCount)).add(uint(lod)).toVar('bucket')
+          const slot = atomicAdd(counterNode.element(bucket), uint(1)).toVar('slot')
+          const matrix = sourceMatrixNode.element(i).toVar('matrix')
+
+          for (let b = 0; b < bucketCount; b++) {
+            If(bucket.equal(uint(b)), () => {
+              If(slot.lessThan(uint(capacityConsts[b])), () => {
+                outMatrixNode.element(uint(offsets[b]).add(slot)).assign(matrix)
+              })
+            })
+          }
+        })
       })
     })
   })()

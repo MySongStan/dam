@@ -3269,10 +3269,11 @@ async function setupTreeScatter() {
       treeScatter = createTreeScatter({
         placements: cachedTreePlacements,
         scale: treeOptions.scale,
+        // Same default as meshlet: GPU indirect draws cannot shadow correctly.
+        castShadow: false,
+        visible: treeOptions.visible,
         windStrength: treeOptions.windStrength,
         windFrequency: treeOptions.windFrequency,
-        castShadow: treeOptions.castShadow,
-        visible: treeOptions.visible,
         renderer: renderer ?? undefined,
         gpuCull: true
       })

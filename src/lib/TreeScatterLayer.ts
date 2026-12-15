@@ -13,9 +13,23 @@ import {
   uv
 } from 'three/tsl'
 import { CENTER, MeshBVH } from 'three-mesh-bvh'
-import { Billboard, Tree } from '@dgreenheck/ez-tree'
+import { Tree } from '@dgreenheck/ez-tree'
 import { thinFoliagePlacements, type FoliagePlacement } from './FoliagePoints'
 import { createTreeGpuCull, type TreeGpuCullHandle } from './TreeGpuCull'
+import {
+  LEAF_DISTANT_DISTANCE,
+  LEAF_DISTANT_HYSTERESIS,
+  LEAF_FAR_END,
+  LEAF_NEAR_DISTANCE,
+  LEAF_NEAR_HYSTERESIS,
+  TREE_CANOPY_LOD_LEVELS,
+  TREE_FIELD_SEED,
+  TREE_FIELD_SPECIES,
+  TREE_PLACEMENT_MIN_SPACING,
+  buildTreeSpeciesPlan,
+  treeSizeJitter,
+  type TreeFieldSpecies
+} from './TreeFieldShared'
 import {
   applySeasonLeafColor,
   isEvergreenPreset,
@@ -24,101 +38,21 @@ import {
 } from './TreeSeason'
 
 /**
- * Instanced LOD tree field.
+ * Instanced LOD tree field (GPU cull / CPU bucket path).
  *
- * Trees come from authored points (or random surface scatter). Drawing uses
- * one InstancedMesh pair per (species, LOD) — not per chunk — to keep draw
- * calls tiny (~species × LOD × 2). Spatial chunks only drive CPU frustum
- * culling: off-screen chunks drop their instances from every bucket.
- *
- * Far LOD is an ez-tree billboard impostor (leaves only, no bark mesh).
- * LOD changes rewrite only the touched buckets' instance matrices.
+ * Canopy species, spacing and LOD distances come from TreeFieldShared — the same
+ * knobs as TreeMeshletLayer. Only trunks differ: here they are ordinary
+ * InstancedMesh LODs (near only) plus compute cull, not meshlet clusters.
  */
 
-interface TreeSpecies {
-  /** ez-tree preset name. */
-  preset: string
-  /** Share of the total tree budget. */
-  weight: number
-  /** Multiplier applied to the scene-derived target tree height. */
-  heightFactor: number
-  /**
-   * Multiplies the preset leaf albedo after load.
-   * Broadleaf greens are lifted under midday sun; pine stays subtler.
-   */
-  leafLift?: THREE.Color
-}
+type TreeSpecies = TreeFieldSpecies
 
-const TREE_SPECIES: TreeSpecies[] = [
-  {
-    preset: 'Pine Medium',
-    weight: 0.56,
-    heightFactor: 1.15,
-    // Bright vivid green — lift value hard so midday maps don't read muddy.
-    leafLift: new THREE.Color(1.02, 1.08, 0.96)
-  },
-  {
-    preset: 'Pine Small',
-    weight: 0.34,
-    heightFactor: 0.78,
-    leafLift: new THREE.Color(1.0, 1.1, 0.95)
-  },
-  {
-    // Last entry takes the remainder, so this stays a sparse accent.
-    preset: 'Oak Medium',
-    weight: 0.1,
-    heightFactor: 1.0,
-    leafLift: new THREE.Color(1.0, 1.06, 0.95)
-  }
-]
-
-/**
- * Authored NN spacing is ~9 m. Densify down to this spacing so the canopy
- * reads as a continuous carpet (fig.1). Thin only rejects accidental overlaps.
- */
-/** Authored points are ~9 m apart; only drop accidental overlaps. */
-const PLACEMENT_MIN_SPACING = 9.5
-
-interface LodDetail {
-  sectionStride?: number
-  segmentFactor?: number
-  leafStride?: number
-  leafScale?: number
-  billboard?: string
-}
-
-interface LodLevel {
-  distance: number
-  detail: LodDetail
-}
-
-/**
- * Three LOD levels (camera-to-instance metres).
- * Mid thins the mesh; far switches to a single-plane impostor (cheaper draws).
- */
-const LOD_LEVELS: LodLevel[] = [
-  { distance: 0, detail: {} },
-  {
-    distance: 220,
-    detail: { sectionStride: 3, segmentFactor: 0.55, leafStride: 3, leafScale: 1.7 }
-  },
-  {
-    // Impostor: billboard leaves only (no bark InstancedMesh).
-    distance: 900,
-    detail: {
-      sectionStride: 16,
-      segmentFactor: 0.18,
-      leafStride: 14,
-      leafScale: 3.2,
-      billboard: Billboard.Single
-    }
-  }
-]
+const TREE_SPECIES = TREE_FIELD_SPECIES
+const PLACEMENT_MIN_SPACING = TREE_PLACEMENT_MIN_SPACING
+const LOD_LEVELS = TREE_CANOPY_LOD_LEVELS
 
 /** Only the nearest trunk LOD casts shadows. Leaf alpha-test shadows are skipped. */
 const SHADOW_LOD_LEVELS = 1
-
-const LOD_HYSTERESIS = 0.05
 const MAX_SURFACE_NORMAL_Y = 0.55
 const UP = new THREE.Vector3(0, 1, 0)
 const DOWN = new THREE.Vector3(0, -1, 0)
@@ -276,29 +210,6 @@ function mulberry32(seed: number): () => number {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296
   }
-}
-
-function shuffle<T>(items: T[], random: () => number): T[] {
-  for (let i = items.length - 1; i > 0; i--) {
-    const j = Math.floor(random() * (i + 1))
-    ;[items[i], items[j]] = [items[j], items[i]]
-  }
-  return items
-}
-
-/** Species are decided before positions so the forest layout is not biased. */
-function buildSpeciesPlan(count: number, random: () => number): number[] {
-  const plan: number[] = []
-  let assigned = 0
-  for (let i = 0; i < TREE_SPECIES.length; i++) {
-    const speciesCount =
-      i === TREE_SPECIES.length - 1
-        ? count - assigned
-        : Math.max(0, Math.round(count * TREE_SPECIES[i].weight))
-    assigned += speciesCount
-    for (let j = 0; j < speciesCount; j++) plan.push(i)
-  }
-  return shuffle(plan, random)
 }
 
 function buildSurfacePatches(target: THREE.Object3D): SurfacePatch[] {
@@ -482,7 +393,7 @@ function buildTemplate(species: TreeSpecies, targetHeight: number): TreeTemplate
   tree.loadPreset(species.preset)
   tree.options.leaves.tint = 0xffffff
   tree.generate()
-  const evergreen = tree.isEvergreen || isEvergreenPreset(species.preset)
+  const evergreen = species.evergreen ?? tree.isEvergreen ?? isEvergreenPreset(species.preset)
   const leafTint = (species.leafLift ?? new THREE.Color(1, 1, 1)).clone()
 
   // Replace the stock leaf material (which contains the instancing-unsafe
@@ -499,8 +410,12 @@ function buildTemplate(species: TreeSpecies, targetHeight: number): TreeTemplate
   for (const material of originalLeafMaterials) material.dispose()
 
   // createGeometry() returns fresh geometries for each LOD level. The tree's
-  // own meshes are not used in the scene.
-  const geometries = LOD_LEVELS.map((level) => tree.createGeometry(level.detail))
+  // own meshes are not used in the scene. Impostor levels keep leaves only.
+  const geometries = LOD_LEVELS.map((level) => {
+    const geometry = tree.createGeometry(level.detail)
+    if (level.detail.billboard) geometry.branches.dispose()
+    return geometry
+  })
   const lod0 = geometries[0]
   const box = new THREE.Box3()
   box.setFromBufferAttribute(lod0.branches.getAttribute('position') as THREE.BufferAttribute)
@@ -509,7 +424,7 @@ function buildTemplate(species: TreeSpecies, targetHeight: number): TreeTemplate
   )
   box.union(leafBox)
   const rawHeight = Math.max(box.max.y - box.min.y, 0.0001)
-  const baseScale = (targetHeight * species.heightFactor) / rawHeight
+  const baseScale = (targetHeight * (species.heightFactor ?? 1)) / rawHeight
 
   return {
     tree,
@@ -528,7 +443,7 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
     placements,
     waterObstacles = [],
     count = 3000,
-    seed = 20261112,
+    seed = TREE_FIELD_SEED,
     maxAttemptsPerTree = 60,
     scale: initialScale = 1,
     windStrength: initialWindStrength = 0,
@@ -610,10 +525,10 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
   const spots: TreeSpot[] = []
 
   if (keptPlacements) {
-    const speciesPlan = buildSpeciesPlan(keptPlacements.length, random)
+    const speciesPlan = buildTreeSpeciesPlan(keptPlacements.length, random)
     for (let i = 0; i < keptPlacements.length; i++) {
       const placement = keptPlacements[i]
-      const baseScale = placement.scale.clone()
+      const baseScale = placement.scale.clone().multiplyScalar(treeSizeJitter(random))
       spots.push({
         speciesIndex: speciesPlan[i],
         position: placement.position.clone(),
@@ -626,7 +541,7 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
       })
     }
   } else if (box && target) {
-    const speciesPlan = buildSpeciesPlan(count, random)
+    const speciesPlan = buildTreeSpeciesPlan(count, random)
     const patches = buildSurfacePatches(target)
     const sampleSurface = createSurfaceSampler(patches, box)
 
@@ -916,6 +831,7 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
       speciesCount: speciesCatalog.length,
       lodCount: LOD_LEVELS.length,
       lodDistances: LOD_LEVELS.map((level) => level.distance),
+      farEnd: LEAF_FAR_END,
       buckets: gpuBuckets
     })
 
@@ -989,8 +905,9 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
       const chunk = spot.chunk
       if (!chunk) continue
 
-      // Off-screen chunk: drop instance from any LOD bucket.
-      if (!chunk.inFrustum) {
+      // Off-screen chunk, or past the far canopy cutoff: drop from every bucket.
+      const distance = camera.position.distanceTo(spot.position)
+      if (!chunk.inFrustum || distance >= LEAF_FAR_END) {
         if (spot.level >= 0) {
           const oldBucket = globalBuckets[spot.speciesIndex]?.[spot.level]
           if (oldBucket) removeSpot(spot, oldBucket, touched)
@@ -999,18 +916,16 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
         continue
       }
 
-      const distance = camera.position.distanceTo(spot.position)
       let level = spot.level < 0 ? 0 : spot.level
-
-      while (
-        level < LOD_LEVELS.length - 1 &&
-        distance > LOD_LEVELS[level + 1].distance * (1 + LOD_HYSTERESIS)
-      ) {
-        level++
-      }
-      while (level > 0 && distance < LOD_LEVELS[level].distance * (1 - LOD_HYSTERESIS)) {
-        level--
-      }
+      // Absolute hysteresis matches TreeMeshletLayer leaf switches.
+      const nearHi = LEAF_NEAR_DISTANCE + LEAF_NEAR_HYSTERESIS
+      const nearLo = LEAF_NEAR_DISTANCE - LEAF_NEAR_HYSTERESIS
+      const distantHi = LEAF_DISTANT_DISTANCE + LEAF_DISTANT_HYSTERESIS
+      const distantLo = LEAF_DISTANT_DISTANCE - LEAF_DISTANT_HYSTERESIS
+      if (level === 0 && distance > nearHi) level = 1
+      else if (level === 1 && distance < nearLo) level = 0
+      if (level === 1 && distance > distantHi) level = 2
+      else if (level === 2 && distance < distantLo) level = distance < nearLo ? 0 : 1
 
       if (level === spot.level) continue
 
@@ -1172,7 +1087,10 @@ export function createTreeScatter(options: TreeScatterOptions): TreeScatterHandl
 
       for (const template of templates) {
         for (const geometryPair of template.geometries) {
-          geometries.add(geometryPair.branches)
+          // Impostor LODs dispose branches at build time.
+          if (geometryPair.branches.getAttribute('position')) {
+            geometries.add(geometryPair.branches)
+          }
           geometries.add(geometryPair.leaves)
         }
         // Host tree meshes are not rendered, but their full-detail geometries
