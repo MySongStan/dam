@@ -1,0 +1,134 @@
+{
+  "name": "dam_voxel_1m_fe",
+  "units": {
+    "length": "m",
+    "displacement": "m",
+    "stress": "Pa"
+  },
+  "grid_dims": [
+    658,
+    541,
+    120
+  ],
+  "voxel_size_m": 1.0,
+  "counts": {
+    "cells": 393652,
+    "nodes": 821826,
+    "elements": 393652
+  },
+  "files": {
+    "cells": {
+      "file": "dam_cells_1m.bin",
+      "dtype": "uint16",
+      "shape": [
+        393652,
+        3
+      ],
+      "note": "voxel grid indices (x,y,z) of cell min corner; 1 voxel = 1 m cube"
+    },
+    "nodes": {
+      "file": "dam_nodes_1m.bin",
+      "dtype": "float32",
+      "shape": [
+        821826,
+        3
+      ],
+      "note": "node coordinates in meters, local origin at voxel bbox min corner"
+    },
+    "hexes": {
+      "file": "dam_hexes_1m.bin",
+      "dtype": "uint32",
+      "shape": [
+        393652,
+        8
+      ],
+      "note": "0-based node indices per C3D8 hex element, same element order as cells"
+    },
+    "displacement": {
+      "file": "dam_displacement_1m.bin",
+      "dtype": "float32",
+      "shape": [
+        821826,
+        3
+      ],
+      "components": [
+        "ux",
+        "uy",
+        "uz"
+      ],
+      "note": "simulated nodal displacement in meters",
+      "max_magnitude_m": 0.03026549145579338
+    },
+    "stress": {
+      "file": "dam_stress_1m.bin",
+      "dtype": "float32",
+      "shape": [
+        393652,
+        6
+      ],
+      "components": [
+        "sxx",
+        "syy",
+        "szz",
+        "sxy",
+        "syz",
+        "szx"
+      ],
+      "note": "simulated element stress tensor in Pa (tension positive)"
+    },
+    "von_mises": {
+      "file": "dam_von_mises_1m.bin",
+      "dtype": "float32",
+      "shape": [
+        393652
+      ],
+      "note": "von Mises stress derived from stress, Pa",
+      "min_Pa": 7081.04833984375,
+      "max_Pa": 2656383.5
+    }
+  },
+  "simulation": {
+    "synthetic": true,
+    "description": "Demo fields for visualization only, not from a real solver. Displacement grows with height (cantilever-like, along +Y) up to ~3 cm at crest; stress is a gravity-like gradient with base concentration.",
+    "displacement_max_m": 0.03026549145579338,
+    "von_mises_min_MPa": 0.007081048563122749,
+    "von_mises_max_MPa": 2.656383514404297
+  },
+  "element_order": "hexes/von_mises/stress element i corresponds to cells[i] and hexes[i]",
+  "axis_note": "Data is Z-up (Blender/glTF-import coords); in three.js rotate x by -PI/2 or map (x,y,z)->(x,z,-y)",
+  "three_js_alignment": {
+    "note": "本地数据为局部坐标(Z-up, 原点在体素最小角)。原始 GLB 在 three.js 世界坐标已带节点旋转(-90 X)与 scale=100，位于场景坐标 x约4~662, y约2087.6~2207.5(高度), z约-814.5~-274.4。对齐方式：把承载本地数据的对象 rotation.x=-PI/2，position=[3.9515, 2087.5697, -274.4005]；或把两套数据放进同一个带相同变换的父级。",
+    "original_gltf_world_bbox_min": [
+      3.9515,
+      2087.5698,
+      -814.5081
+    ],
+    "original_gltf_world_bbox_max": [
+      661.7171,
+      2207.5328,
+      -274.4005
+    ],
+    "original_gltf_world_bbox_size": [
+      657.7656,
+      119.963,
+      540.1076
+    ],
+    "local_data_bbox_min": [
+      0,
+      0,
+      0
+    ],
+    "local_data_bbox_max": [
+      658,
+      541,
+      120
+    ],
+    "rotation_x_rad": -1.5707963267948966,
+    "position": [
+      3.9515,
+      2087.5697,
+      -274.4005
+    ],
+    "voxel_rounding_note": "体素按1m取整，局部包围盒658x541x120比原模型657.77x540.11x119.96最多多出约0.9m取整误差"
+  }
+}

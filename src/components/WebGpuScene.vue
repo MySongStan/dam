@@ -117,6 +117,16 @@ import {
 } from '../lib/ModelMaterialIntervention'
 import { createDxTerrainColorGrade, type DxTerrainColorGrade } from '../lib/DxTerrainColorGrade'
 import {
+  DAM_FE_DEFORM_SCALE_DEFAULT,
+  DAM_FE_DEFORM_SCALE_MAX,
+  DAM_FE_DEFORM_SCALE_MIN,
+  DAM_FE_EXPECTED_STRESS_RANGE_MPA,
+  createDamFeLayer,
+  damFeStressLegend,
+  loadDamFeData,
+  type DamFeLayerHandle
+} from '../lib/DamFeLayer'
+import {
   applyTupleToVector3,
   downloadSceneConfig,
   isSceneConfig,
@@ -458,6 +468,12 @@ const NIGHT_VIEW_HOUR = 21
 let hourBeforeNight = 17
 let roadModel: THREE.Object3D | null = null
 let damModel: THREE.Object3D | null = null
+/** Voxel FE layer and its loader; created on first switch to 体素有限元. */
+let damFeLayer: DamFeLayerHandle | null = null
+let damFeAbort: AbortController | null = null
+let damFeLoadToken = 0
+/** Names of the four mesh nodes inside SM_MS_DaBa.glb that make up the dam. */
+const DAM_ORIGINAL_MESH_NAMES = new Set(['SM_DaBa', 'SM_DaBa_Bu', 'SM_DaBa_M', 'SM_DaBa_YWZi'])
 let towerModel: THREE.Object3D | null = null
 let towerReveal: TowerLayerHandle | null = null
 let meshletPipeline: MeshletDrawingPipeline | null = null
@@ -3415,6 +3431,21 @@ const uiState: SceneUiState = reactive<SceneUiState>({
     status: { building: false, ready: false, discharge: 0, floodedArea: 0, floodedDepth: 0, maxRise: 0, maxRiseAt: 0, length: 0 }
   },
   tower: { layerCount: 0, shown: 0, playing: false },
+  damFe: {
+    mode: 'original',
+    shown: false,
+    loading: false,
+    progress: 0,
+    error: null,
+    cellCount: 0,
+    view: 'stress',
+    deform: true,
+    deformScale: DAM_FE_DEFORM_SCALE_DEFAULT,
+    maxDisplacementM: 0,
+    stressMinMPa: DAM_FE_EXPECTED_STRESS_RANGE_MPA[0],
+    stressMaxMPa: DAM_FE_EXPECTED_STRESS_RANGE_MPA[1],
+    stressLegend: damFeStressLegend(DAM_FE_EXPECTED_STRESS_RANGE_MPA[0], DAM_FE_EXPECTED_STRESS_RANGE_MPA[1])
+  },
   views: [
     { id: 'overview', label: '全景' },
     { id: 'dam', label: '大坝' },
@@ -3570,6 +3601,143 @@ function flyToUiView(id: UiViewId) {
   void animateCameraToView(view, THREE.MathUtils.clamp(1.6 + distance / 9000, 1.8, 3.6))
 }
 
+// ---------------------------------------------------------------------------
+// Voxel finite-element dam view: show / hide against the original dam model.
+// ---------------------------------------------------------------------------
+
+/** Show or hide only the four dam meshes of SM_MS_DaBa.glb (never the terrain or other models). */
+function setOriginalDamVisible(visible: boolean) {
+  if (!damModel) return
+  let matched = 0
+  damModel.traverse((object) => {
+    if (object.name && DAM_ORIGINAL_MESH_NAMES.has(object.name)) {
+      object.visible = visible
+      matched += 1
+    }
+  })
+  // Fallback if a future export renames the nodes: the GLB holds only the dam.
+  if (matched === 0) damModel.visible = visible
+}
+
+/** Swap the dam representation in one step: hide the original while the voxels show, restore on the way back. */
+function showDamFeLayer(show: boolean) {
+  const fe = uiState.damFe
+  if (!damFeLayer) {
+    fe.shown = false
+    if (damModel) setOriginalDamVisible(true)
+    return
+  }
+  if (show) {
+    damFeLayer.setView(fe.view)
+    damFeLayer.setDeform(fe.deform, fe.deformScale)
+    setOriginalDamVisible(false)
+    damFeLayer.group.visible = true
+  } else {
+    damFeLayer.group.visible = false
+    setOriginalDamVisible(true)
+  }
+  fe.shown = damFeLayer.group.visible
+}
+
+function cancelDamFeLoad() {
+  damFeLoadToken += 1
+  if (damFeAbort) {
+    damFeAbort.abort()
+    damFeAbort = null
+  }
+  uiState.damFe.loading = false
+  uiState.damFe.progress = 0
+}
+
+async function ensureDamFeLoading(): Promise<void> {
+  const fe = uiState.damFe
+  if (damFeLayer || fe.loading) return
+  const token = ++damFeLoadToken
+  const controller = new AbortController()
+  damFeAbort = controller
+  fe.loading = true
+  fe.progress = 0
+  fe.error = null
+  try {
+    const data = await loadDamFeData({
+      signal: controller.signal,
+      onProgress: (fraction, stage) => {
+        if (disposed || token !== damFeLoadToken) return
+        fe.progress = fraction
+        progressText.value = `体素有限元：${stage}`
+      }
+    })
+    if (disposed || token !== damFeLoadToken || controller.signal.aborted) return
+    if (!scene) throw new Error('三维场景尚未就绪')
+    const layer = createDamFeLayer(data)
+    layer.group.visible = false
+    scene.add(layer.group)
+    damFeLayer = layer
+    damFeAbort = null
+    fe.cellCount = data.cellCount
+    fe.maxDisplacementM = data.maxDisplacementM
+    fe.stressMinMPa = data.stressMinMPa
+    fe.stressMaxMPa = data.stressMaxMPa
+    fe.stressLegend = damFeStressLegend(data.stressMinMPa, data.stressMaxMPa)
+    fe.loading = false
+    fe.progress = 1
+    fe.error = null
+    console.info(
+      `[dam-fe] 体素有限元已加载：${data.cellCount} 单元，${data.nodeCount} 节点，` +
+        `外露面 ${data.surface.faceCount} 个（${data.surface.faceCount * 2} 三角形 / ${data.surface.vertexCount} 顶点），` +
+        `应力 ${data.stressMinMPa.toFixed(3)}–${data.stressMaxMPa.toFixed(2)} MPa，` +
+        `最大单元位移 ${(data.maxDisplacementM * 100).toFixed(2)} cm`
+    )
+    if (uiState.damFe.mode === 'voxel') showDamFeLayer(true)
+  } catch (err) {
+    if (token !== damFeLoadToken || disposed) return
+    damFeAbort = null
+    fe.loading = false
+    fe.progress = 0
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    const message = err instanceof Error ? err.message : String(err)
+    console.error('[dam-fe] 体素有限元数据加载失败', err)
+    fe.mode = 'original'
+    fe.error = message
+    showDamFeLayer(false)
+  }
+}
+
+function setDamFeMode(mode: 'original' | 'voxel') {
+  const fe = uiState.damFe
+  if (mode === 'original') {
+    if (fe.loading) cancelDamFeLoad()
+    fe.mode = 'original'
+    fe.error = null
+    showDamFeLayer(false)
+    return
+  }
+  if (mode !== 'voxel') return
+  if (fe.mode === 'voxel' && (fe.shown || fe.loading)) return
+  fe.mode = 'voxel'
+  fe.error = null
+  if (damFeLayer) showDamFeLayer(true)
+  else void ensureDamFeLoading()
+}
+
+function setDamFeView(view: 'plain' | 'stress') {
+  const fe = uiState.damFe
+  fe.view = view === 'plain' ? 'plain' : 'stress'
+  damFeLayer?.setView(fe.view)
+}
+
+function setDamFeDeform(enabled: boolean) {
+  const fe = uiState.damFe
+  fe.deform = enabled
+  damFeLayer?.setDeform(fe.deform, fe.deformScale)
+}
+
+function setDamFeDeformScale(scale: number) {
+  const fe = uiState.damFe
+  fe.deformScale = THREE.MathUtils.clamp(Math.round(scale), DAM_FE_DEFORM_SCALE_MIN, DAM_FE_DEFORM_SCALE_MAX)
+  damFeLayer?.setDeform(fe.deform, fe.deformScale)
+}
+
 const sceneUi: SceneUi = {
   state: uiState,
   actions: {
@@ -3707,6 +3875,13 @@ const sceneUi: SceneUi = {
     showTowerLayers(count) {
       showIntakeTower(count)
     },
+    setDamFeMode,
+    retryDamFe() {
+      setDamFeMode('voxel')
+    },
+    setDamFeView,
+    setDamFeDeform,
+    setDamFeDeformScale,
     flyToView: flyToUiView
   }
 }
@@ -4927,6 +5102,8 @@ async function initScene() {
         LEAF_SHEEN,
         applySunIntensity,
         get scene() { return scene },
+        get dam() { return damModel },
+        get damFe() { return damFeLayer },
         get pipeline() { return renderPipeline },
         get scenePass() { return scenePass },
         get camera() { return camera },
@@ -5119,6 +5296,14 @@ onBeforeUnmount(() => {
   downstreamFlood?.dispose()
   downstreamFlood = null
   downstreamShown.value = false
+  damFeLoadToken += 1
+  damFeAbort?.abort()
+  damFeAbort = null
+  if (damFeLayer) {
+    scene?.remove(damFeLayer.group)
+    damFeLayer.dispose()
+    damFeLayer = null
+  }
   if (reservoirWater) {
     reservoirWater.dispose()
     reservoirWater = null

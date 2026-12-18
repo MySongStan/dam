@@ -128,6 +128,26 @@ export function createMockSceneUi(): SceneUi {
       }
     },
     tower: { layerCount: 7, shown: 7, playing: false },
+    damFe: {
+      mode: 'original',
+      shown: false,
+      loading: false,
+      progress: 0,
+      error: null,
+      cellCount: 0,
+      view: 'stress',
+      deform: true,
+      deformScale: 100,
+      maxDisplacementM: 0,
+      stressMinMPa: 0.007081048563122749,
+      stressMaxMPa: 2.656383514404297,
+      stressLegend: [
+        { label: '0.007', color: '#2c5be6' },
+        { label: '0.89', color: '#1fc07a' },
+        { label: '1.77', color: '#ffd93b' },
+        { label: '2.66 MPa', color: '#e6392f' }
+      ]
+    },
     views: [
       { id: 'overview', label: '全景' },
       { id: 'dam', label: '大坝' },
@@ -422,6 +442,50 @@ export function createMockSceneUi(): SceneUi {
       showTowerLayers(count) {
         state.tower.playing = false
         state.tower.shown = clamp(Math.round(count), 0, state.tower.layerCount)
+      },
+      setDamFeMode(mode) {
+        const fe = state.damFe
+        if (mode === 'original') {
+          fe.mode = 'original'
+          fe.shown = false
+          fe.loading = false
+          fe.progress = 0
+          fe.error = null
+          return
+        }
+        if (fe.mode === 'voxel' && fe.shown) return
+        fe.mode = 'voxel'
+        fe.error = null
+        if (fe.cellCount > 0) {
+          fe.shown = true
+          return
+        }
+        fe.loading = true
+        fe.progress = 0.1
+        window.setTimeout(() => {
+          if (fe.mode !== 'voxel') return
+          fe.loading = false
+          fe.progress = 1
+          fe.cellCount = 393652
+          fe.maxDisplacementM = 0.030014
+          fe.shown = true
+        }, 900)
+      },
+      retryDamFe() {
+        const fe = state.damFe
+        fe.cellCount = 0
+        fe.error = null
+        fe.mode = 'original'
+        this.setDamFeMode('voxel')
+      },
+      setDamFeView(view) {
+        state.damFe.view = view
+      },
+      setDamFeDeform(value) {
+        state.damFe.deform = value
+      },
+      setDamFeDeformScale(scale) {
+        state.damFe.deformScale = clamp(Math.round(scale), 0, 300)
       },
       flyToView(id) {
         console.info('[mock] flyToView', id)

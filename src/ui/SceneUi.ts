@@ -32,6 +32,11 @@ export interface UiGaugeLevel {
 
 export type UiViewId = 'overview' | 'dam' | 'spillway' | 'tower' | 'downstream'
 
+/** Which model stands in for the dam: the original GLB or the voxel FE view. */
+export type DamFeMode = 'original' | 'voxel'
+/** What the voxel FE view shows: plain concrete voxels or the von Mises stress map. */
+export type DamFeView = 'plain' | 'stress'
+
 export interface SceneUiState {
   /** False while the scene loads and during the opening flight: the interface stays hidden. */
   ready: boolean
@@ -188,6 +193,33 @@ export interface SceneUiState {
     shown: number
     playing: boolean
   }
+  /** Voxel finite-element view of the dam (synthetic demo data). */
+  damFe: {
+    /** What the switch asks to show. */
+    mode: DamFeMode
+    /** The voxel FE layer is actually drawn (the original dam is hidden). */
+    shown: boolean
+    loading: boolean
+    /** 0..1 while loading. */
+    progress: number
+    /** Load failure text, or null. */
+    error: string | null
+    /** Number of voxel elements once loaded. */
+    cellCount: number
+    /** Plain voxels or the von Mises stress cloud. */
+    view: DamFeView
+    /** Deformation display on/off; switching it off resets the voxels. */
+    deform: boolean
+    /** Deformation exaggeration, 0..300. */
+    deformScale: number
+    /** Largest element displacement in the data, metres (≈0.030). */
+    maxDisplacementM: number
+    /** von Mises stress range of the data, MPa. */
+    stressMinMPa: number
+    stressMaxMPa: number
+    /** Colour classes of the stress ramp (blue → green → yellow → red). */
+    stressLegend: UiLegendClass[]
+  }
 
   views: Array<UiOption<UiViewId>>
 }
@@ -246,6 +278,15 @@ export interface SceneUiActions {
   /** Plays the tower up storey by storey. */
   playTower(): void
   showTowerLayers(count: number): void
+
+  /** Switches the dam between the original GLB and the voxel FE view (loads data on first use). */
+  setDamFeMode(mode: DamFeMode): void
+  /** Tries the voxel FE load again after a failure. */
+  retryDamFe(): void
+  setDamFeView(view: DamFeView): void
+  setDamFeDeform(value: boolean): void
+  /** 0..300 */
+  setDamFeDeformScale(scale: number): void
 
   flyToView(id: UiViewId): void
 }

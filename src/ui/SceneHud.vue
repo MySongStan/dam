@@ -15,6 +15,7 @@ import { fixed, whole } from './format'
 import UiIcon, { type UiIconName } from './controls/UiIcon.vue'
 import UiLegend from './controls/UiLegend.vue'
 import UiSegmented from './controls/UiSegmented.vue'
+import DamFePanel from './panels/DamFePanel.vue'
 import DownstreamPanel from './panels/DownstreamPanel.vue'
 import RoutingPanel from './panels/RoutingPanel.vue'
 import SettingsDrawer from './panels/SettingsDrawer.vue'
@@ -27,14 +28,15 @@ const props = defineProps<{ ui: SceneUi }>()
 const state = props.ui.state
 const actions = props.ui.actions
 
-type ModuleId = 'water' | 'spillway' | 'routing' | 'downstream' | 'tower'
+type ModuleId = 'water' | 'spillway' | 'routing' | 'downstream' | 'tower' | 'damfe'
 
 const PANELS: Record<ModuleId, Component> = {
   water: WaterPanel,
   spillway: SpillwayPanel,
   routing: RoutingPanel,
   downstream: DownstreamPanel,
-  tower: TowerPanel
+  tower: TowerPanel,
+  damfe: DamFePanel
 }
 
 interface ModuleEntry {
@@ -52,6 +54,7 @@ const modules = computed<ModuleEntry[]>(() => {
   if (state.routing.available) list.push({ id: 'routing', label: '调洪演算', icon: 'routing', live: state.routing.running })
   list.push({ id: 'downstream', label: '下游淹没', icon: 'downstream', live: state.downstream.shown || state.downstream.status.building })
   if (state.tower.layerCount > 0) list.push({ id: 'tower', label: '进水塔', icon: 'tower', live: state.tower.playing })
+  list.push({ id: 'damfe', label: '坝体有限元', icon: 'voxel', live: state.damFe.shown })
   return list
 })
 
@@ -79,6 +82,11 @@ const DAY_NIGHT: Array<{ id: 'day' | 'night'; label: string; icon: UiIconName }>
   { id: 'night', label: '夜间', icon: 'moon' }
 ]
 
+const DAM_FE_MODES = [
+  { id: 'original' as const, label: '原始模型' },
+  { id: 'voxel' as const, label: '体素有限元' }
+]
+
 const downstreamFlow = computed(() =>
   state.downstream.shown ? state.downstream.status.discharge : state.spillway.discharge + state.downstream.baseFlow
 )
@@ -86,6 +94,9 @@ const downstreamFlow = computed(() =>
 const waterLegend = computed(() => state.water.depthShown && state.water.rise > 0 && state.water.depthClasses.length > 0)
 const downstreamLegend = computed(
   () => state.downstream.shown && state.downstream.depth && state.downstream.depthClasses.length > 0
+)
+const damFeStressLegend = computed(
+  () => state.damFe.shown && state.damFe.view === 'stress' && state.damFe.stressLegend.length > 0
 )
 
 function onKeydown(event: KeyboardEvent) {
@@ -142,6 +153,22 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
           </dl>
 
           <div class="ui-tools ui-glass">
+            <UiSegmented
+              class="ui-tools__damfe"
+              label="大坝显示模型"
+              :model-value="state.damFe.mode"
+              :options="DAM_FE_MODES"
+              data-action="damfe-mode"
+              @update:model-value="(id) => actions.setDamFeMode(id)"
+            />
+            <span
+              v-if="state.damFe.loading"
+              class="ui-tools__loading"
+              role="status"
+              aria-label="正在加载体素有限元数据"
+            >
+              <i class="ui-fe-spinner" />
+            </span>
             <UiSegmented
               class="ui-tools__daynight"
               label="白天或夜间"
@@ -219,6 +246,31 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
         <TransitionGroup tag="div" name="ui-legend" class="ui-legends">
           <UiLegend v-if="waterLegend" key="water" title="库区淹没水深" :classes="state.water.depthClasses" />
           <UiLegend v-if="downstreamLegend" key="downstream" title="下游淹没水深" :classes="state.downstream.depthClasses" />
+          <UiLegend
+            v-if="damFeStressLegend"
+            key="damfe-stress"
+            title="坝体 von Mises 应力 MPa（模拟数据）"
+            :classes="state.damFe.stressLegend"
+          />
+          <div v-if="state.damFe.shown" key="damfe-info" class="ui-legend ui-glass ui-fe-legend" role="note">
+            <div class="ui-legend__title">坝体体素有限元 <em>模拟数据</em></div>
+            <div class="ui-legend__line">
+              1 m 体素 · {{ whole(state.damFe.cellCount) }} 单元 · {{ state.damFe.view === 'stress' ? '应力云图' : '普通体素' }}
+            </div>
+            <div v-if="state.damFe.deform" class="ui-legend__line">
+              变形放大 ×{{ whole(state.damFe.deformScale) }} · 显示最大位移
+              {{ fixed(state.damFe.maxDisplacementM * state.damFe.deformScale, 2) }} m
+            </div>
+            <div v-else class="ui-legend__line">变形已关闭 · 体素已复位</div>
+          </div>
+          <div v-if="state.damFe.error" key="damfe-error" class="ui-note ui-note--red ui-glass ui-fe-alert" role="alert">
+            <UiIcon name="warn" :size="16" />
+            <div class="ui-fe-alert__text">
+              <strong>体素有限元加载失败</strong>
+              <span>{{ state.damFe.error }}</span>
+            </div>
+            <button type="button" class="ui-btn" @click="actions.retryDamFe()">重试</button>
+          </div>
         </TransitionGroup>
       </div>
     </Transition>
@@ -354,12 +406,31 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
   padding: 0 10px;
 }
 
+.ui-tools__damfe .ui-seg__item {
+  min-height: 30px;
+  padding: 0 9px;
+}
+
+.ui-tools__loading {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+}
+
 .ui-tools__settings {
   min-height: 36px;
   padding: 0 12px;
 }
 
 /* Narrow windows: the name goes first, then the brand, so the figures and the switches stay whole. */
+@container ui-hud (max-width: 1400px) {
+  /* The control also lives in the 坝体有限元 panel, so it leaves the top bar before crowding the figures. */
+  .ui-tools__damfe {
+    display: none;
+  }
+}
+
 @container ui-hud (max-width: 1120px) {
   .ui-brand {
     padding: 0 11px;
@@ -588,6 +659,49 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 .ui-hud--drawer .ui-legends {
   right: calc(var(--ui-gap) + var(--ui-drawer-width) + 12px);
   bottom: 68px;
+}
+
+.ui-legend__title em {
+  margin-left: 6px;
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--ui-amber);
+}
+
+.ui-legend__line {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ui-text-2);
+  white-space: nowrap;
+}
+
+.ui-legend__line + .ui-legend__line {
+  margin-top: 2px;
+}
+
+.ui-fe-alert {
+  align-items: center;
+  max-width: 360px;
+}
+
+.ui-fe-alert__text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  font-weight: 400;
+}
+
+.ui-fe-alert__text strong {
+  font-weight: 600;
+}
+
+.ui-fe-alert .ui-btn {
+  flex: none;
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
 }
 
 /* --- Motion --- */
