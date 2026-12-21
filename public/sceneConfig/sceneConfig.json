@@ -39,8 +39,7 @@
     "lightIntensity": 1
   },
   "atmosphere": {
-    "timeOfDay": 17,
-    "dayOfYear": 317,
+    "timeOfDay": 13,
     "sunGlare": 1,
     "backlight": 1
   },
@@ -95,7 +94,7 @@
     "weirCoefficient": 0.36
   },
   "waterGauge": {
-    "visible": true,
+    "visible": false,
     "levels": [
       { "id": "dead", "name": "死水位", "elevation": 2148.0, "color": "#8d9aa6" },
       { "id": "floodLimit", "name": "汛限水位", "elevation": 2186.5, "color": "#4fc3f7" },

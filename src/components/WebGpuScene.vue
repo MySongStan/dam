@@ -3,7 +3,16 @@
 import '../lib/IdleCallbackDeadline'
 import { nextTick, onBeforeUnmount, onMounted, reactive, ref, watchEffect } from 'vue'
 import SceneHud from '../ui/SceneHud.vue'
-import type { SceneUi, SceneUiState, UiViewId } from '../ui/SceneUi'
+import type { DamFeView, SceneUi, SceneUiState, UiViewId } from '../ui/SceneUi'
+import {
+  DEFAULT_TIME_OF_DAY,
+  SITE_ALTITUDE,
+  SITE_LATITUDE,
+  SITE_LONGITUDE,
+  dayOfYear,
+  daysInYear,
+  siteDate
+} from '../lib/SiteTime'
 import * as THREE from 'three/webgpu'
 import { ACESFilmicToneMapping } from 'three/webgpu'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
@@ -117,14 +126,22 @@ import {
 } from '../lib/ModelMaterialIntervention'
 import { createDxTerrainColorGrade, type DxTerrainColorGrade } from '../lib/DxTerrainColorGrade'
 import {
+  DAM_FE_DATASETS,
   DAM_FE_DEFORM_SCALE_DEFAULT,
   DAM_FE_DEFORM_SCALE_MAX,
   DAM_FE_DEFORM_SCALE_MIN,
   DAM_FE_EXPECTED_STRESS_RANGE_MPA,
+  DAM_FE_SOLID_2M_EXPECTED_STRESS_RANGE_MPA,
+  DAM_FE_SOLID_2M_LOCAL_SIZE,
   createDamFeLayer,
   damFeStressLegend,
-  loadDamFeData,
-  type DamFeLayerHandle
+  loadDamFeDataset,
+  loadDamFeStressTimeSeries,
+  type DamFeCutAxis,
+  type DamFeDataset,
+  type DamFeLayerHandle,
+  type DamFeStressTimeSeries,
+  type DamFeTimeSeriesMeta
 } from '../lib/DamFeLayer'
 import {
   applyTupleToVector3,
@@ -159,7 +176,8 @@ const TREE_RENDER_MODE_LABELS: Record<TreeRenderMode, string> = {
 }
 
 const DEFAULT_TREE_OPTIONS = {
-  scale: 1.06,
+  // 树木绘制比例：整体缩放 2（树体为基准点位的 2 倍）。
+  scale: 2,
   windStrength: 0,
   windFrequency: 0.5,
   castShadow: true,
@@ -200,8 +218,8 @@ const waterRiseMax = ref(0)
 const waterRising = ref(false)
 /** Whether the raised pool is painted by depth class. */
 const waterDepthShown = ref(true)
-/** Whether the staff gauge with the characteristic levels is shown. */
-const gaugeShown = ref(true)
+/** Whether the staff gauge with the characteristic levels is shown. Off by default; the panel switch and sceneConfig can turn it on. */
+const gaugeShown = ref(false)
 /** Current water elevation (metres), for the panel; null until the dam is known. */
 const waterElevationShown = ref<number | null>(null)
 /** Characteristic levels with how far the water is from each, for the panel. */
@@ -271,13 +289,13 @@ const statsVram = ref('0.00 MB')
 /** e.g. "6120 / 8138（间距 4.5m）" — drawn / source points */
 const statsTrees = ref('0')
 
-const ATMOSPHERE_LONGITUDE = 102.2
-const ATMOSPHERE_LATITUDE = 28.5
-const ATMOSPHERE_ALTITUDE = 2000
-const ATMOSPHERE_DATE = new Date(2026, 10, 13, 12, 0, 0)
-const ATMOSPHERE_YEAR = ATMOSPHERE_DATE.getFullYear()
-/** Clock time at the site is China Standard Time. */
-const SITE_UTC_OFFSET_HOURS = 8
+const ATMOSPHERE_LONGITUDE = SITE_LONGITUDE
+const ATMOSPHERE_LATITUDE = SITE_LATITUDE
+const ATMOSPHERE_ALTITUDE = SITE_ALTITUDE
+/** The day the page opens, from the machine's own calendar. */
+const ATMOSPHERE_OPEN_DATE = new Date()
+const ATMOSPHERE_YEAR = ATMOSPHERE_OPEN_DATE.getFullYear()
+const ATMOSPHERE_OPEN_DAY = dayOfYear(ATMOSPHERE_OPEN_DATE)
 // The atmosphere works in physical units where sunlit ground is only about
 // 0.05-0.1, so daylight needs an exposure well above 1 to look like daylight.
 const SCENE_EXPOSURE = 5
@@ -286,6 +304,10 @@ const SCENE_EXPOSURE = 5
 const UNLIT_COLOR_SCALE = 0.8 / SCENE_EXPOSURE
 // Direct sunlight fades out between the horizon and one degree below it.
 const SUN_CUTOFF_SIN_ELEVATION = -Math.sin(THREE.MathUtils.degToRad(1))
+// The scene pass keeps a stencil buffer for the FE section cut. Anything that
+// copies the scene's depth buffer (water, spillway mist) must use a matching
+// depth+stencil format, so the flag lives here and is passed along.
+const SCENE_PASS_STENCIL = true
 // The water is drawn after the solid scene, whose depth it reads, and before
 // the clouds (render order 10), which can be between it and the camera.
 const WATER_RENDER_ORDER = 5
@@ -337,9 +359,9 @@ let atmosphereLight: AtmosphereLight | null = null
 let atmosphereBackground: ReturnType<typeof skyBackground> | null = null
 let sunGlare: SunGlareNode | null = null
 let atmosphereEnvironment: ReturnType<typeof skyEnvironment> | null = null
-let atmosphereDate = new Date(ATMOSPHERE_DATE)
-let atmosphereTimeOfDay = 12
-let atmosphereDayOfYear = dayOfYear(ATMOSPHERE_DATE)
+let atmosphereTimeOfDay = DEFAULT_TIME_OF_DAY
+let atmosphereDayOfYear = ATMOSPHERE_OPEN_DAY
+let atmosphereDate = siteDate(ATMOSPHERE_YEAR, atmosphereDayOfYear, atmosphereTimeOfDay)
 /** When true, changing atmosphere dayOfYear also drives tree season. */
 let linkSeasonToDay = true
 let sunIntensity = 0.9
@@ -465,13 +487,23 @@ const MOONLESS_CLOUD_LIGHT = 0.7
 const nightLighting = { enabled: true, intensity: 1 }
 /** Hour the night view shows, and the hour to go back to when it is left. */
 const NIGHT_VIEW_HOUR = 21
-let hourBeforeNight = 17
+let hourBeforeNight = DEFAULT_TIME_OF_DAY
 let roadModel: THREE.Object3D | null = null
 let damModel: THREE.Object3D | null = null
 /** Voxel FE layer and its loader; created on first switch to 体素有限元. */
 let damFeLayer: DamFeLayerHandle | null = null
 let damFeAbort: AbortController | null = null
 let damFeLoadToken = 0
+/** Time-series file (46 MB) is fetched lazily and cached here until the scene unmounts. */
+let damFeTimeSeries: DamFeStressTimeSeries | null = null
+let damFeTimeSeriesAbort: AbortController | null = null
+let damFeTimeSeriesToken = 0
+/** Metadata of the loaded 2 m dataset's time series (mirrors uiState.damFe arrays). */
+let damFeTimeSeriesMeta: DamFeTimeSeriesMeta | null = null
+/** Accumulated playback time, ms, at the current speed. */
+let damFeTimeSeriesElapsedMs = 0
+/** Original reservoir-water state saved while the time series drives the pool level. */
+let damFeTimeSeriesSavedWater: { rise: number; goal: number | null } | null = null
 /** Names of the four mesh nodes inside SM_MS_DaBa.glb that make up the dam. */
 const DAM_ORIGINAL_MESH_NAMES = new Set(['SM_DaBa', 'SM_DaBa_Bu', 'SM_DaBa_M', 'SM_DaBa_YWZi'])
 let towerModel: THREE.Object3D | null = null
@@ -2299,7 +2331,11 @@ function ensureSpillway(anyway = false) {
   if (!strip) return
   const structure = scene.getObjectByName(SPILLWAY_STRUCTURE_NAME) ?? null
   if (!structure && !anyway) return
-  spillway = createSpillwayDischarge(strip, structure, { renderOrder: WATER_RENDER_ORDER + 3 })
+  spillway = createSpillwayDischarge(strip, structure, {
+    renderOrder: WATER_RENDER_ORDER + 3,
+    reversedDepth: renderer?.reversedDepthBuffer === true,
+    stencilBuffer: SCENE_PASS_STENCIL
+  })
   if (spillway) scene.add(spillway.object)
 }
 
@@ -2772,30 +2808,13 @@ function applySunIntensity() {
   }
 }
 
-function isLeapYear(year: number): boolean {
-  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
-}
-
-function daysInYear(year: number): number {
-  return isLeapYear(year) ? 366 : 365
-}
-
-/** Day of year in local calendar days, 1 = January 1. */
-function dayOfYear(date: Date): number {
-  const start = Date.UTC(date.getFullYear(), 0, 1)
-  const current = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate())
-  return Math.round((current - start) / 86400000) + 1
-}
-
 function applyAtmosphereDate() {
   const year = ATMOSPHERE_YEAR
   const day = THREE.MathUtils.clamp(Math.round(atmosphereDayOfYear), 1, daysInYear(year))
   atmosphereDayOfYear = day
-  const wholeHours = Math.floor(atmosphereTimeOfDay)
-  const minutes = Math.round((atmosphereTimeOfDay - wholeHours) * 60)
   // The site keeps China Standard Time (UTC+8). Build the instant in UTC so the
   // sun does not move with the viewer's own time zone.
-  atmosphereDate = new Date(Date.UTC(year, 0, day, wholeHours - SITE_UTC_OFFSET_HOURS, minutes, 0, 0))
+  atmosphereDate = siteDate(year, day, atmosphereTimeOfDay)
   updateAtmosphereSun()
 }
 
@@ -3404,7 +3423,7 @@ const uiState: SceneUiState = reactive<SceneUiState>({
     elevation: null,
     depthShown: true,
     depthClasses: FLOOD_DEPTH_CLASSES.map(({ label, color }) => ({ label, color })),
-    gaugeShown: true,
+    gaugeShown: gaugeShown.value,
     levels: []
   },
   spillway: { open: false, openingPct: 0, gatePct: 0, discharge: 0, head: 0, velocity: 0, regime: '' },
@@ -3433,18 +3452,40 @@ const uiState: SceneUiState = reactive<SceneUiState>({
   tower: { layerCount: 0, shown: 0, playing: false },
   damFe: {
     mode: 'original',
+    dataset: 'shell1m',
+    loadedDataset: null,
     shown: false,
     loading: false,
     progress: 0,
+    stage: '',
     error: null,
     cellCount: 0,
+    nodeCount: 0,
+    voxelSizeM: DAM_FE_DATASETS.shell1m.voxelSizeM,
+    localSize: [658, 541, 120],
     view: 'stress',
     deform: true,
     deformScale: DAM_FE_DEFORM_SCALE_DEFAULT,
     maxDisplacementM: 0,
     stressMinMPa: DAM_FE_EXPECTED_STRESS_RANGE_MPA[0],
     stressMaxMPa: DAM_FE_EXPECTED_STRESS_RANGE_MPA[1],
-    stressLegend: damFeStressLegend(DAM_FE_EXPECTED_STRESS_RANGE_MPA[0], DAM_FE_EXPECTED_STRESS_RANGE_MPA[1])
+    stressLegend: damFeStressLegend(DAM_FE_EXPECTED_STRESS_RANGE_MPA[0], DAM_FE_EXPECTED_STRESS_RANGE_MPA[1]),
+    cut: false,
+    cutAxis: 'x',
+    cutPositionM: Math.round(DAM_FE_SOLID_2M_LOCAL_SIZE[0] / 2),
+    cutFlipped: false,
+    timeSeries: false,
+    timeSeriesPlaying: false,
+    timeSeriesStep: 0,
+    timeSeriesSteps: 0,
+    timeSeriesTimes: [],
+    timeSeriesWaterLevelsM: [],
+    timeSeriesSpeed: 1,
+    timeSeriesLoop: true,
+    timeSeriesIntervalMs: 500,
+    timeSeriesLoading: false,
+    timeSeriesProgress: 0,
+    timeSeriesError: null
   },
   views: [
     { id: 'overview', label: '全景' },
@@ -3622,13 +3663,16 @@ function setOriginalDamVisible(visible: boolean) {
 /** Swap the dam representation in one step: hide the original while the voxels show, restore on the way back. */
 function showDamFeLayer(show: boolean) {
   const fe = uiState.damFe
-  if (!damFeLayer) {
+  if (!damFeLayer || damFeLayer.dataset !== fe.dataset) {
+    if (damFeLayer) damFeLayer.group.visible = false
     fe.shown = false
     if (damModel) setOriginalDamVisible(true)
+    syncDamFeTimeSeriesVisibility()
     return
   }
   if (show) {
     damFeLayer.setView(fe.view)
+    applyDamFeCut()
     damFeLayer.setDeform(fe.deform, fe.deformScale)
     setOriginalDamVisible(false)
     damFeLayer.group.visible = true
@@ -3637,6 +3681,363 @@ function showDamFeLayer(show: boolean) {
     setOriginalDamVisible(true)
   }
   fe.shown = damFeLayer.group.visible
+  syncDamFeTimeSeriesVisibility()
+}
+
+/** Release the current FE geometry and restore the original dam. */
+function disposeDamFeLayer() {
+  const fe = uiState.damFe
+  cancelDamFeTimeSeriesLoad()
+  fe.timeSeriesPlaying = false
+  damFeTimeSeriesElapsedMs = 0
+  releaseDamFeTimeSeriesWater()
+  if (damFeLayer) {
+    scene?.remove(damFeLayer.group)
+    damFeLayer.dispose()
+    damFeLayer = null
+  }
+  fe.loadedDataset = null
+  fe.shown = false
+  if (damModel) setOriginalDamVisible(true)
+}
+
+/** Reset the panel figures to the selected dataset's pre-load defaults. */
+function resetDamFeStats(dataset: DamFeDataset) {
+  const fe = uiState.damFe
+  fe.cellCount = 0
+  fe.nodeCount = 0
+  fe.voxelSizeM = DAM_FE_DATASETS[dataset].voxelSizeM
+  fe.localSize = [0, 0, 0]
+  fe.maxDisplacementM = 0
+  const range =
+    dataset === 'solid2m' ? DAM_FE_SOLID_2M_EXPECTED_STRESS_RANGE_MPA : DAM_FE_EXPECTED_STRESS_RANGE_MPA
+  fe.stressMinMPa = range[0]
+  fe.stressMaxMPa = range[1]
+  fe.stressLegend = damFeStressLegend(range[0], range[1])
+}
+
+// ---------------------------------------------------------------------------
+// 2 m FE stress time series: lazy load, playback and reservoir water linkage
+// ---------------------------------------------------------------------------
+
+function damFeTimeSeriesReady(): boolean {
+  return (
+    damFeTimeSeries !== null &&
+    damFeLayer !== null &&
+    damFeLayer.dataset === 'solid2m' &&
+    damFeLayer.cellCount === damFeTimeSeries.cellCount
+  )
+}
+
+/** The time series only takes over while the 2 m FE layer is actually drawn. */
+function damFeTimeSeriesEffective(): boolean {
+  const fe = uiState.damFe
+  return (
+    fe.timeSeries &&
+    fe.mode === 'voxel' &&
+    fe.shown &&
+    fe.loadedDataset === 'solid2m' &&
+    damFeTimeSeriesReady()
+  )
+}
+
+/** Save the scene's own reservoir level once, before the time series takes it over. */
+function captureDamFeTimeSeriesWater() {
+  if (damFeTimeSeriesSavedWater) return
+  damFeTimeSeriesSavedWater = { rise: waterLevel.rise, goal: waterRiseGoal }
+}
+
+/** Drive the reservoir pool to the time step's water_level_m through the existing water controls. */
+function applyDamFeTimeSeriesWater(step: number) {
+  const meta = damFeTimeSeries?.meta ?? damFeTimeSeriesMeta
+  const level = meta?.waterLevelM[step]
+  if (typeof level !== 'number' || !Number.isFinite(level)) return
+  if (!reservoirPool || !reservoirWater) return
+  captureDamFeTimeSeriesWater()
+  // The time series owns the pool while on: stop any scene-side rising animation.
+  waterRiseGoal = null
+  const target = level - reservoirPool.base
+  const maxRise = reservoirWater.maxLevelRise
+  const limit = maxRise > 0 ? maxRise : Math.max(target, 0)
+  waterLevel.rise = THREE.MathUtils.clamp(target, 0, limit)
+  applyWaterRise()
+}
+
+/** Restore the reservoir level saved before the time series took over. */
+function releaseDamFeTimeSeriesWater() {
+  const saved = damFeTimeSeriesSavedWater
+  if (!saved) return
+  damFeTimeSeriesSavedWater = null
+  waterLevel.rise = saved.rise
+  waterRiseGoal = saved.goal
+  applyWaterRise()
+}
+
+/**
+ * Push the current step (or the static field when off/hidden) into the layer's
+ * stress attribute / cut-cap field and the reservoir pool height.
+ */
+function syncDamFeTimeSeriesVisuals() {
+  const fe = uiState.damFe
+  if (!fe.timeSeries || !damFeTimeSeriesEffective() || !damFeLayer || !damFeTimeSeries) {
+    damFeLayer?.setStressQuantized(null)
+    releaseDamFeTimeSeriesWater()
+    return
+  }
+  const steps = damFeTimeSeries.steps
+  const step = THREE.MathUtils.clamp(Math.round(fe.timeSeriesStep), 0, Math.max(steps - 1, 0))
+  if (step !== fe.timeSeriesStep) fe.timeSeriesStep = step
+  damFeLayer.setStressQuantized(damFeTimeSeries.stepData(step))
+  applyDamFeTimeSeriesWater(step)
+}
+
+/** Called when the FE layer is shown/hidden (voxel ↔ original): pause + hand back the water while hidden. */
+function syncDamFeTimeSeriesVisibility() {
+  const fe = uiState.damFe
+  if (!fe.timeSeries) return
+  if (fe.mode !== 'voxel' || !fe.shown) {
+    if (fe.timeSeriesPlaying) fe.timeSeriesPlaying = false
+    damFeTimeSeriesElapsedMs = 0
+    releaseDamFeTimeSeriesWater()
+    return
+  }
+  syncDamFeTimeSeriesVisuals()
+}
+
+function resetDamFeTimeSeriesState() {
+  const fe = uiState.damFe
+  fe.timeSeries = false
+  fe.timeSeriesPlaying = false
+  fe.timeSeriesStep = 0
+  fe.timeSeriesSteps = 0
+  fe.timeSeriesTimes = []
+  fe.timeSeriesWaterLevelsM = []
+  fe.timeSeriesIntervalMs = 500
+  fe.timeSeriesLoading = false
+  fe.timeSeriesProgress = 0
+  fe.timeSeriesError = null
+  damFeTimeSeriesElapsedMs = 0
+  damFeTimeSeriesMeta = null
+}
+
+function cancelDamFeTimeSeriesLoad() {
+  damFeTimeSeriesToken += 1
+  if (damFeTimeSeriesAbort) {
+    damFeTimeSeriesAbort.abort()
+    damFeTimeSeriesAbort = null
+  }
+  const fe = uiState.damFe
+  fe.timeSeriesLoading = false
+  fe.timeSeriesProgress = 0
+}
+
+function fillDamFeTimeSeriesMetaState(meta: DamFeTimeSeriesMeta | null) {
+  const fe = uiState.damFe
+  if (!meta) {
+    fe.timeSeriesSteps = 0
+    fe.timeSeriesTimes = []
+    fe.timeSeriesWaterLevelsM = []
+    fe.timeSeriesIntervalMs = 500
+    fe.timeSeriesStep = 0
+    return
+  }
+  fe.timeSeriesSteps = meta.steps
+  fe.timeSeriesTimes = [...meta.times]
+  fe.timeSeriesWaterLevelsM = [...meta.waterLevelM]
+  fe.timeSeriesIntervalMs = meta.intervalMs
+  fe.timeSeriesStep = THREE.MathUtils.clamp(fe.timeSeriesStep, 0, Math.max(meta.steps - 1, 0))
+}
+
+/** Fetch the 46 MB time-series file on first enable; cached in memory for later toggles. */
+async function ensureDamFeTimeSeries(): Promise<void> {
+  const fe = uiState.damFe
+  if (fe.dataset !== 'solid2m' || fe.loadedDataset !== 'solid2m' || !damFeLayer || damFeLayer.dataset !== 'solid2m') {
+    return
+  }
+  const meta = damFeTimeSeriesMeta
+  if (!meta) {
+    fe.timeSeriesError = '缺少时间序列元数据（dam_web_meta.json 的 time_series 段）'
+    fe.timeSeriesLoading = false
+    fe.timeSeriesProgress = 0
+    return
+  }
+  if (damFeTimeSeriesReady()) {
+    fe.timeSeriesLoading = false
+    fe.timeSeriesProgress = 1
+    fe.timeSeriesError = null
+    syncDamFeTimeSeriesVisuals()
+    return
+  }
+  if (fe.timeSeriesLoading) return
+  const token = ++damFeTimeSeriesToken
+  const controller = new AbortController()
+  damFeTimeSeriesAbort = controller
+  fe.timeSeriesLoading = true
+  fe.timeSeriesProgress = 0
+  fe.timeSeriesError = null
+  try {
+    const ts = await loadDamFeStressTimeSeries(meta, damFeLayer.cellCount, {
+      baseUrl: import.meta.env.BASE_URL ?? '/',
+      signal: controller.signal,
+      onProgress: (fraction, stage) => {
+        if (disposed || token !== damFeTimeSeriesToken) return
+        fe.timeSeriesProgress = fraction
+        progressText.value = `时间序列（2m 实体）：${stage}`
+      }
+    })
+    if (disposed || token !== damFeTimeSeriesToken || controller.signal.aborted) return
+    damFeTimeSeriesAbort = null
+    if (fe.dataset !== 'solid2m' || !damFeLayer || damFeLayer.dataset !== 'solid2m') return
+    if (ts.cellCount !== damFeLayer.cellCount) {
+      throw new Error(`时间序列单元数不一致（${ts.cellCount} / ${damFeLayer.cellCount}）`)
+    }
+    damFeTimeSeries = ts
+    fe.timeSeriesLoading = false
+    fe.timeSeriesProgress = 1
+    fe.timeSeriesError = null
+    console.info(
+      `[dam-fe] 时间序列已加载：${ts.steps} 步 × ${ts.cellCount} 单元（${(ts.data.byteLength / 1048576).toFixed(1)} MB），` +
+        `水位 ${Math.min(...ts.meta.waterLevelM).toFixed(1)}–${Math.max(...ts.meta.waterLevelM).toFixed(1)} m`
+    )
+    syncDamFeTimeSeriesVisuals()
+  } catch (err) {
+    if (token !== damFeTimeSeriesToken || disposed) return
+    damFeTimeSeriesAbort = null
+    fe.timeSeriesLoading = false
+    fe.timeSeriesProgress = 0
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    const message = err instanceof Error ? err.message : String(err)
+    console.error('[dam-fe] 时间序列数据加载失败', err)
+    fe.timeSeriesError = message
+    syncDamFeTimeSeriesVisuals()
+  }
+}
+
+function setDamFeTimeSeries(value: boolean) {
+  const fe = uiState.damFe
+  if (value) {
+    if (
+      fe.dataset !== 'solid2m' ||
+      fe.loadedDataset !== 'solid2m' ||
+      !damFeLayer ||
+      damFeLayer.dataset !== 'solid2m'
+    ) {
+      return
+    }
+    if (fe.timeSeries) return
+    fe.timeSeries = true
+    fe.timeSeriesPlaying = false
+    fe.timeSeriesStep = 0
+    fe.timeSeriesError = null
+    damFeTimeSeriesElapsedMs = 0
+    if (damFeTimeSeriesReady()) {
+      fe.timeSeriesLoading = false
+      fe.timeSeriesProgress = 1
+      syncDamFeTimeSeriesVisuals()
+    } else {
+      void ensureDamFeTimeSeries()
+    }
+  } else {
+    if (!fe.timeSeries) return
+    fe.timeSeries = false
+    fe.timeSeriesPlaying = false
+    fe.timeSeriesStep = 0
+    fe.timeSeriesError = null
+    damFeTimeSeriesElapsedMs = 0
+    cancelDamFeTimeSeriesLoad()
+    syncDamFeTimeSeriesVisuals()
+  }
+}
+
+function playDamFeTimeSeries() {
+  const fe = uiState.damFe
+  if (!fe.timeSeries || fe.dataset !== 'solid2m') return
+  if (!damFeTimeSeriesReady()) {
+    if (!fe.timeSeriesLoading && !fe.timeSeriesError) void ensureDamFeTimeSeries()
+    return
+  }
+  if (!damFeTimeSeriesEffective()) return
+  if (!fe.timeSeriesLoop && fe.timeSeriesStep >= fe.timeSeriesSteps - 1) {
+    fe.timeSeriesStep = 0
+    syncDamFeTimeSeriesVisuals()
+  }
+  damFeTimeSeriesElapsedMs = 0
+  fe.timeSeriesPlaying = true
+}
+
+function pauseDamFeTimeSeries() {
+  uiState.damFe.timeSeriesPlaying = false
+  damFeTimeSeriesElapsedMs = 0
+}
+
+function setDamFeTimeSeriesStep(step: number) {
+  const fe = uiState.damFe
+  if (!fe.timeSeries || fe.dataset !== 'solid2m') return
+  const max = Math.max(0, fe.timeSeriesSteps - 1)
+  const next = THREE.MathUtils.clamp(Math.round(Number.isFinite(step) ? step : 0), 0, max)
+  fe.timeSeriesStep = next
+  // Scrubbing pauses playback so the chosen step stays put.
+  fe.timeSeriesPlaying = false
+  damFeTimeSeriesElapsedMs = 0
+  syncDamFeTimeSeriesVisuals()
+}
+
+function setDamFeTimeSeriesSpeed(speed: number) {
+  if (speed !== 0.5 && speed !== 1 && speed !== 2) return
+  uiState.damFe.timeSeriesSpeed = speed
+  damFeTimeSeriesElapsedMs = 0
+}
+
+function setDamFeTimeSeriesLoop(value: boolean) {
+  uiState.damFe.timeSeriesLoop = value
+}
+
+function retryDamFeTimeSeries() {
+  const fe = uiState.damFe
+  if (fe.dataset !== 'solid2m' || fe.loadedDataset !== 'solid2m') return
+  fe.timeSeriesError = null
+  if (!fe.timeSeries) {
+    fe.timeSeries = true
+    fe.timeSeriesStep = 0
+  }
+  void ensureDamFeTimeSeries()
+}
+
+/** Called from the render loop: advance the step on the 500 ms / speed cadence. */
+function updateDamFeTimeSeries(deltaSeconds: number) {
+  const fe = uiState.damFe
+  if (!fe.timeSeries || !fe.timeSeriesPlaying) {
+    damFeTimeSeriesElapsedMs = 0
+    return
+  }
+  if (!damFeTimeSeriesEffective() || !damFeTimeSeries) return
+  const interval = Math.max(50, fe.timeSeriesIntervalMs / Math.max(0.1, fe.timeSeriesSpeed))
+  damFeTimeSeriesElapsedMs += deltaSeconds * 1000
+  const steps = damFeTimeSeries.steps
+  let changed = false
+  let guard = 0
+  while (damFeTimeSeriesElapsedMs >= interval && guard++ < steps * 2) {
+    damFeTimeSeriesElapsedMs -= interval
+    let next = fe.timeSeriesStep + 1
+    if (next >= steps) {
+      if (fe.timeSeriesLoop) next = 0
+      else {
+        fe.timeSeriesPlaying = false
+        damFeTimeSeriesElapsedMs = 0
+        next = steps - 1
+        if (next !== fe.timeSeriesStep) {
+          fe.timeSeriesStep = next
+          changed = true
+        }
+        break
+      }
+    }
+    if (next !== fe.timeSeriesStep) {
+      fe.timeSeriesStep = next
+      changed = true
+    }
+  }
+  if (changed) syncDamFeTimeSeriesVisuals()
 }
 
 function cancelDamFeLoad() {
@@ -3647,44 +4048,80 @@ function cancelDamFeLoad() {
   }
   uiState.damFe.loading = false
   uiState.damFe.progress = 0
+  uiState.damFe.stage = ''
 }
 
 async function ensureDamFeLoading(): Promise<void> {
   const fe = uiState.damFe
-  if (damFeLayer || fe.loading) return
+  const dataset = fe.dataset
+  if (damFeLayer && damFeLayer.dataset === dataset) return
+  if (fe.loading) return
   const token = ++damFeLoadToken
   const controller = new AbortController()
   damFeAbort = controller
   fe.loading = true
   fe.progress = 0
+  fe.stage = '准备读取…'
   fe.error = null
   try {
-    const data = await loadDamFeData({
+    const data = await loadDamFeDataset(dataset, {
       signal: controller.signal,
       onProgress: (fraction, stage) => {
         if (disposed || token !== damFeLoadToken) return
         fe.progress = fraction
-        progressText.value = `体素有限元：${stage}`
+        fe.stage = stage
+        progressText.value = `体素有限元（${DAM_FE_DATASETS[dataset].label}）：${stage}`
       }
     })
     if (disposed || token !== damFeLoadToken || controller.signal.aborted) return
     if (!scene) throw new Error('三维场景尚未就绪')
+    // A different dataset may have been requested while decoding; drop stale results.
+    if (uiState.damFe.dataset !== data.dataset) {
+      if (token === damFeLoadToken) {
+        fe.loading = false
+        fe.progress = 0
+        fe.stage = ''
+        damFeAbort = null
+      }
+      return
+    }
+    if (damFeLayer) {
+      scene.remove(damFeLayer.group)
+      damFeLayer.dispose()
+      damFeLayer = null
+    }
     const layer = createDamFeLayer(data)
     layer.group.visible = false
     scene.add(layer.group)
     damFeLayer = layer
     damFeAbort = null
+    fe.loadedDataset = data.dataset
     fe.cellCount = data.cellCount
+    fe.nodeCount = data.nodeCount
+    fe.voxelSizeM = data.voxelSizeM
+    fe.localSize = [data.surface.size[0], data.surface.size[1], data.surface.size[2]]
     fe.maxDisplacementM = data.maxDisplacementM
     fe.stressMinMPa = data.stressMinMPa
     fe.stressMaxMPa = data.stressMaxMPa
     fe.stressLegend = damFeStressLegend(data.stressMinMPa, data.stressMaxMPa)
+    if (data.dataset === 'solid2m') {
+      if (damFeTimeSeries && damFeTimeSeries.cellCount !== data.cellCount) damFeTimeSeries = null
+      damFeTimeSeriesMeta = data.timeSeriesMeta
+      fillDamFeTimeSeriesMetaState(damFeTimeSeriesMeta)
+    } else {
+      damFeTimeSeriesMeta = null
+      fillDamFeTimeSeriesMetaState(null)
+    }
     fe.loading = false
     fe.progress = 1
+    fe.stage = ''
     fe.error = null
     console.info(
-      `[dam-fe] 体素有限元已加载：${data.cellCount} 单元，${data.nodeCount} 节点，` +
+      `[dam-fe] 体素有限元（${DAM_FE_DATASETS[data.dataset].label}）已加载：` +
+        `${data.cellCount} 单元，${data.nodeCount} 节点，` +
         `外露面 ${data.surface.faceCount} 个（${data.surface.faceCount * 2} 三角形 / ${data.surface.vertexCount} 顶点），` +
+        (data.wireEdges ? `全部边线 ${data.wireEdges.edgeCount} 条，` : '') +
+        (data.solidField ? `内部单元数据 ${data.solidField.cellCount} 个，` : '') +
         `应力 ${data.stressMinMPa.toFixed(3)}–${data.stressMaxMPa.toFixed(2)} MPa，` +
         `最大单元位移 ${(data.maxDisplacementM * 100).toFixed(2)} cm`
     )
@@ -3694,6 +4131,7 @@ async function ensureDamFeLoading(): Promise<void> {
     damFeAbort = null
     fe.loading = false
     fe.progress = 0
+    fe.stage = ''
     if (err instanceof DOMException && err.name === 'AbortError') return
     const message = err instanceof Error ? err.message : String(err)
     console.error('[dam-fe] 体素有限元数据加载失败', err)
@@ -3709,6 +4147,7 @@ function setDamFeMode(mode: 'original' | 'voxel') {
     if (fe.loading) cancelDamFeLoad()
     fe.mode = 'original'
     fe.error = null
+    fe.stage = ''
     showDamFeLayer(false)
     return
   }
@@ -3716,13 +4155,37 @@ function setDamFeMode(mode: 'original' | 'voxel') {
   if (fe.mode === 'voxel' && (fe.shown || fe.loading)) return
   fe.mode = 'voxel'
   fe.error = null
-  if (damFeLayer) showDamFeLayer(true)
-  else void ensureDamFeLoading()
+  if (damFeLayer && damFeLayer.dataset === fe.dataset) showDamFeLayer(true)
+  else {
+    if (damFeLayer) disposeDamFeLayer()
+    void ensureDamFeLoading()
+  }
 }
 
-function setDamFeView(view: 'plain' | 'stress') {
+function setDamFeDataset(dataset: DamFeDataset) {
   const fe = uiState.damFe
-  fe.view = view === 'plain' ? 'plain' : 'stress'
+  if (dataset !== 'shell1m' && dataset !== 'solid2m') return
+  if (fe.dataset === dataset) return
+  fe.dataset = dataset
+  fe.error = null
+  // Ignore any in-flight load for the old dataset and release its geometry.
+  if (fe.loading) cancelDamFeLoad()
+  // Time series belongs to the 2 m solid: stop any download/playback and restore the water.
+  cancelDamFeTimeSeriesLoad()
+  releaseDamFeTimeSeriesWater()
+  resetDamFeTimeSeriesState()
+  if (damFeLayer) disposeDamFeLayer()
+  resetDamFeStats(dataset)
+  if (fe.mode === 'voxel') {
+    // Keep the original dam visible until the new dataset is ready.
+    showDamFeLayer(false)
+    void ensureDamFeLoading()
+  }
+}
+
+function setDamFeView(view: DamFeView) {
+  const fe = uiState.damFe
+  fe.view = view === 'plain' ? 'plain' : view === 'wireframe' ? 'wireframe' : 'stress'
   damFeLayer?.setView(fe.view)
 }
 
@@ -3736,6 +4199,52 @@ function setDamFeDeformScale(scale: number) {
   const fe = uiState.damFe
   fe.deformScale = THREE.MathUtils.clamp(Math.round(scale), DAM_FE_DEFORM_SCALE_MIN, DAM_FE_DEFORM_SCALE_MAX)
   damFeLayer?.setDeform(fe.deform, fe.deformScale)
+}
+
+/** Local extent (metres) along a cut axis; falls back to the 2 m solid bbox before load. */
+function damFeCutExtent(axis: DamFeCutAxis): number {
+  const size = uiState.damFe.localSize
+  const index = axis === 'x' ? 0 : axis === 'y' ? 1 : 2
+  const loaded = size[index]
+  return loaded > 0 ? loaded : DAM_FE_SOLID_2M_LOCAL_SIZE[index]
+}
+
+/** Push the current cut settings to the loaded layer (ignored by the 1 m shell). */
+function applyDamFeCut() {
+  const fe = uiState.damFe
+  damFeLayer?.setCut({
+    enabled: fe.cut,
+    axis: fe.cutAxis,
+    positionM: fe.cutPositionM,
+    flipped: fe.cutFlipped
+  })
+}
+
+function setDamFeCut(value: boolean) {
+  uiState.damFe.cut = value
+  applyDamFeCut()
+}
+
+function setDamFeCutAxis(axis: DamFeCutAxis) {
+  if (axis !== 'x' && axis !== 'y' && axis !== 'z') return
+  const fe = uiState.damFe
+  fe.cutAxis = axis
+  const max = damFeCutExtent(axis)
+  if (fe.cutPositionM > max) fe.cutPositionM = Math.round(max / 2)
+  fe.cutPositionM = THREE.MathUtils.clamp(fe.cutPositionM, 0, max)
+  applyDamFeCut()
+}
+
+function setDamFeCutPosition(positionM: number) {
+  const fe = uiState.damFe
+  const max = damFeCutExtent(fe.cutAxis)
+  fe.cutPositionM = THREE.MathUtils.clamp(Number.isFinite(positionM) ? positionM : 0, 0, max)
+  applyDamFeCut()
+}
+
+function flipDamFeCut() {
+  uiState.damFe.cutFlipped = !uiState.damFe.cutFlipped
+  applyDamFeCut()
 }
 
 const sceneUi: SceneUi = {
@@ -3876,12 +4385,27 @@ const sceneUi: SceneUi = {
       showIntakeTower(count)
     },
     setDamFeMode,
+    setDamFeDataset,
     retryDamFe() {
-      setDamFeMode('voxel')
+      const fe = uiState.damFe
+      fe.error = null
+      if (fe.mode === 'original') setDamFeMode('voxel')
+      else if (!fe.loading && !damFeLayer) void ensureDamFeLoading()
     },
     setDamFeView,
     setDamFeDeform,
     setDamFeDeformScale,
+    setDamFeCut,
+    setDamFeCutAxis,
+    setDamFeCutPosition,
+    flipDamFeCut,
+    setDamFeTimeSeries,
+    playDamFeTimeSeries,
+    pauseDamFeTimeSeries,
+    setDamFeTimeSeriesStep,
+    setDamFeTimeSeriesSpeed,
+    setDamFeTimeSeriesLoop,
+    retryDamFeTimeSeries,
     flyToView: flyToUiView
   }
 }
@@ -4718,6 +5242,7 @@ async function loadAllModels() {
         skyCover: cloudMirror.sample,
         renderOrder: WATER_RENDER_ORDER,
         reversedDepth: renderer?.reversedDepthBuffer === true,
+        stencilBuffer: SCENE_PASS_STENCIL,
         rushStrips: { [SPILLWAY_WATER_NAME]: SPILLWAY_WATER_RUSH }
       })
       snapshotModelMaterials(model, url, modelNameFromUrl(url))
@@ -4984,7 +5509,10 @@ async function initScene() {
 
     setupAtmosphere()
 
-    scenePass = pass(scene, camera)
+    // Stencil buffer on the scene pass: the FE section cut closes the solid with
+    // a stencil-capped cut plane. With reversed depth three picks the
+    // depth32float-stencil8 format, keeping the 32-bit depth precision.
+    scenePass = pass(scene, camera, { stencilBuffer: SCENE_PASS_STENCIL })
     // Road highlight writes `roadGlow`. Bloom that target only, so the sunlit
     // terrain and the dam do not grow a halo. The sun still uses lens flare.
     // `diffuseColor` is the surface colour, for the lamp light added after dark.
@@ -5115,6 +5643,29 @@ async function initScene() {
         setTime: (h: number) => setAtmosphereTime(h),
         setDay: (day: number) => setAtmosphereDay(day),
         setMoonPhase: (phase: number | null) => setMoonPhase(phase),
+        get time() {
+          const context = atmosphereContext
+          let sunElevationDeg: number | null = null
+          let sunAzimuthDeg: number | null = null
+          if (context) {
+            const sun = (context.sunDirectionECEF.value as THREE.Vector3).clone()
+            sun.transformDirection(
+              worldFromECEF.copy(context.matrixWorldToECEF.value as THREE.Matrix4).invert()
+            )
+            sunElevationDeg = THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(sun.y, -1, 1)))
+            sunAzimuthDeg = THREE.MathUtils.radToDeg(Math.atan2(sun.z, sun.x))
+          }
+          return {
+            hour: atmosphereTimeOfDay,
+            dayOfYear: atmosphereDayOfYear,
+            year: ATMOSPHERE_YEAR,
+            date: atmosphereDate.toISOString(),
+            sunElevationDeg,
+            sunAzimuthDeg,
+            lightIntensity: atmosphereLight?.intensity ?? null,
+            exposure: renderer?.toneMappingExposure ?? null
+          }
+        },
         ui: sceneUi,
         uiView,
         get moon() {
@@ -5167,6 +5718,7 @@ async function initScene() {
           if (reservoirWater) reservoirWater.update(dt)
           updateRouting(dt)
           updateWaterRise(dt)
+          updateDamFeTimeSeries(dt)
           updateDownstreamFlood(dt)
           waterGauge?.update(camera, renderer.domElement.clientHeight)
           if (volumeCloud) volumeCloud.update(dt, camera.position.y)
@@ -5299,6 +5851,10 @@ onBeforeUnmount(() => {
   damFeLoadToken += 1
   damFeAbort?.abort()
   damFeAbort = null
+  cancelDamFeTimeSeriesLoad()
+  releaseDamFeTimeSeriesWater()
+  damFeTimeSeries = null
+  damFeTimeSeriesMeta = null
   if (damFeLayer) {
     scene?.remove(damFeLayer.group)
     damFeLayer.dispose()

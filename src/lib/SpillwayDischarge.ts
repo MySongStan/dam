@@ -87,7 +87,7 @@ function drawAtTrueDepth(structure: THREE.Object3D): void {
 export function createSpillwayDischarge(
   strip: THREE.Mesh,
   structure: THREE.Object3D | null,
-  options: { renderOrder: number }
+  options: { renderOrder: number; reversedDepth?: boolean; stencilBuffer?: boolean }
 ): SpillwayDischargeHandle | null {
   if (structure) {
     drawAtTrueDepth(structure)
@@ -100,7 +100,9 @@ export function createSpillwayDischarge(
   const state: SpillwayState = createSpillwayState()
   const flow: SpillwayFlowHandle = createSpillwayFlow(layout, state, { renderOrder: options.renderOrder })
   const spray: SpillwaySprayHandle = createSpillwaySpray(layout, state, {
-    renderOrder: options.renderOrder + 2
+    renderOrder: options.renderOrder + 2,
+    reversedDepth: options.reversedDepth,
+    stencilBuffer: options.stencilBuffer
   })
   const object = new THREE.Group()
   object.name = 'SpillwayDischarge'

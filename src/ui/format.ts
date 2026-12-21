@@ -14,12 +14,28 @@ export function whole(value: number | null | undefined): string {
   return fixed(value, 0)
 }
 
-/** Hours 0..24 as HH:MM. */
+/** Hours 0..24 as HH:MM; the end of the day reads 24:00 rather than 00:00. */
 export function clock(hour: number): string {
-  const minutes = Math.round((((hour % 24) + 24) % 24) * 60) % 1440
+  if (hour >= 24) return '24:00'
+  const minutes = Math.round((((hour % 24) + 24) % 24) * 60)
+  if (minutes >= 1440) return '24:00'
   const h = Math.floor(minutes / 60)
   const m = minutes % 60
   return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+}
+
+/** Where in the day a clock hour falls, as a short label. */
+export function hourPeriod(hour: number): string {
+  const h = ((hour % 24) + 24) % 24
+  if (h < 5) return '深夜'
+  if (h < 7) return '拂晓'
+  if (h < 9) return '清晨'
+  if (h < 11) return '上午'
+  if (h < 13) return '正午'
+  if (h < 17) return '午后'
+  if (h < 19) return '傍晚'
+  if (h < 21) return '入夜'
+  return '夜间'
 }
 
 /** Day of the year (1 = 1 January) as "M月D日". */

@@ -1,0 +1,316 @@
+{
+  "name": "dam_solid_2m",
+  "units": {
+    "length": "m",
+    "displacement": "m",
+    "stress": "Pa"
+  },
+  "grid_dims": [
+    329,
+    271,
+    60
+  ],
+  "voxel_size_m": 2,
+  "fill_rule": "solid column fill: every (x,y) column from z=0 (bbox min) up to the highest surface cell in that column; 2m voxels coarsened from the 1m surface voxelization",
+  "solid_cells": 2012348,
+  "counts": {
+    "cells": 2012348,
+    "nodes": 2112024,
+    "elements": 2012348
+  },
+  "exposed_faces": 198204,
+  "files": {
+    "cells": {
+      "file": "dam_cells_2m.bin",
+      "dtype": "uint16",
+      "shape": [
+        2012348,
+        3
+      ],
+      "note": "voxel grid indices (x,y,z) of cell min corner; 1 cell = 2m cube"
+    },
+    "nodes": {
+      "file": "dam_nodes_2m.bin",
+      "dtype": "float32",
+      "shape": [
+        2112024,
+        3
+      ],
+      "note": "node coordinates in meters (multiples of 2), local origin at voxel bbox min corner"
+    },
+    "hexes": {
+      "file": "dam_hexes_2m.bin",
+      "dtype": "uint32",
+      "shape": [
+        2012348,
+        8
+      ],
+      "note": "0-based node indices per C3D8 hex element, same element order as cells"
+    },
+    "displacement": {
+      "file": "dam_displacement_2m.bin",
+      "dtype": "float32",
+      "shape": [
+        2112024,
+        3
+      ],
+      "components": [
+        "ux",
+        "uy",
+        "uz"
+      ],
+      "note": "simulated nodal displacement in meters",
+      "max_magnitude_m": 0.030265403911471367
+    },
+    "stress": {
+      "file": "dam_stress_2m.bin",
+      "dtype": "float32",
+      "shape": [
+        2012348,
+        6
+      ],
+      "components": [
+        "sxx",
+        "syy",
+        "szz",
+        "sxy",
+        "syz",
+        "szx"
+      ],
+      "note": "simulated element stress tensor in Pa (tension positive)"
+    },
+    "von_mises": {
+      "file": "dam_von_mises_2m.bin",
+      "dtype": "float32",
+      "shape": [
+        2012348
+      ],
+      "note": "von Mises stress derived from stress, Pa",
+      "min_Pa": 14149.595703125,
+      "max_Pa": 3526077
+    },
+    "render": {
+      "file": "dam_render_2m.bin",
+      "dtype": "float32",
+      "shape": [
+        198204,
+        4,
+        7
+      ],
+      "components": [
+        "px",
+        "py",
+        "pz",
+        "dx",
+        "dy",
+        "dz",
+        "von_mises_Pa"
+      ],
+      "note": "non-indexed exterior surface quads for rendering: per face 4 corners CCW from outside, interleaved stride 7 floats (position m, element-average displacement m, element von Mises Pa); local coords (Z-up)",
+      "bytes_per_vertex": 28,
+      "vertices": 792816
+    }
+  },
+  "simulation": {
+    "synthetic": true,
+    "description": "Demo fields for visualization only, not from a real solver. Displacement grows with height (cantilever-like, along +Y) up to ~3 cm at crest; stress is a gravity-like gradient with base concentration.",
+    "displacement_max_m": 0.030265403911471367,
+    "von_mises_min_MPa": 0.014149595983326435,
+    "von_mises_max_MPa": 3.5260770320892334
+  },
+  "element_order": "hexes/von_mises/stress element i corresponds to cells[i] and hexes[i]",
+  "axis_note": "Data is Z-up (Blender/glTF-import coords); in three.js rotate x by -PI/2 or map (x,y,z)->(x,z,-y)",
+  "three_js_alignment": {
+    "note": "本地数据为局部坐标(Z-up, 原点在体素最小角)。原始 GLB 在 three.js 世界坐标已带节点旋转(-90 X)与 scale=100。对齐方式：把承载本地数据的对象 rotation.x=-PI/2，position=[3.9515, 2087.5697, -274.4005]。",
+    "original_gltf_world_bbox_min": [
+      3.9515,
+      2087.5698,
+      -814.5081
+    ],
+    "original_gltf_world_bbox_max": [
+      661.7171,
+      2207.5328,
+      -274.4005
+    ],
+    "original_gltf_world_bbox_size": [
+      657.7656,
+      119.963,
+      540.1076
+    ],
+    "local_data_bbox_min": [
+      0,
+      0,
+      0
+    ],
+    "local_data_bbox_max": [
+      658,
+      542,
+      120
+    ],
+    "rotation_x_rad": -1.5707963267948966,
+    "position": [
+      3.9515,
+      2087.5697,
+      -274.4005
+    ]
+  },
+  "wire": {
+    "edges": 6235849,
+    "files": {
+      "ids": {
+        "file": "dam_wire_2m_ids.bin",
+        "dtype": "uint32",
+        "length": 6235849,
+        "note": "per edge: bits 0..23 linear lattice start index; bits 24..25 axis (0=+x,1=+y,2=+z). lattice dims X1=330,Y1=272,Z1=61; encode linear=(i*Y1+j)*Z1+k; start position m=(2i,2j,2k), end=start+(axis unit)*2"
+      },
+      "vm": {
+        "file": "dam_wire_2m_vm.bin",
+        "dtype": "uint8",
+        "length": 6235849,
+        "note": "per edge quantized average von Mises of incident elements: Pa = vm_min + q/255*(vm_max-vm_min)",
+        "vm_min_Pa": 14149.595703125,
+        "vm_max_Pa": 3526077
+      },
+      "disp": {
+        "file": "dam_wire_2m_disp.bin",
+        "dtype": "int16",
+        "shape": [
+          6235849,
+          3
+        ],
+        "note": "per edge average element displacement (local m), int16: m = raw/32767*DISP_SCALE",
+        "DISP_SCALE_m": 0.04
+      }
+    },
+    "lattice_dims": [
+      330,
+      272,
+      61
+    ],
+    "note": "All unique lattice edges of the 2m solid (outer + interior), shared edges counted once; average of incident elements for stress color and displacement."
+  },
+  "time_series": {
+    "name": "dam_stress_ts_2m",
+    "steps": 24,
+    "cell_count": 2012348,
+    "file": "dam_stress_ts_2m.bin",
+    "dtype": "uint8",
+    "shape": [
+      24,
+      2012348
+    ],
+    "layout": "step-major: step t, cell i at index t*cell_count + i; cell order identical to dam_von_mises_2m.bin / cells_solid_2m",
+    "quantization": {
+      "min_Pa": 14149.595703125,
+      "max_Pa": 3526077,
+      "formula": "Pa = min_Pa + q/255*(max_Pa-min_Pa); values clamped to the fixed range (same as static von Mises range)"
+    },
+    "times": [
+      "2026-01-01",
+      "2026-01-16",
+      "2026-01-31",
+      "2026-02-15",
+      "2026-03-02",
+      "2026-03-17",
+      "2026-04-01",
+      "2026-04-16",
+      "2026-05-01",
+      "2026-05-16",
+      "2026-05-31",
+      "2026-06-15",
+      "2026-06-30",
+      "2026-07-15",
+      "2026-07-30",
+      "2026-08-14",
+      "2026-08-29",
+      "2026-09-13",
+      "2026-09-28",
+      "2026-10-13",
+      "2026-10-28",
+      "2026-11-12",
+      "2026-11-27",
+      "2026-12-12"
+    ],
+    "labels": [
+      "2026-01-01",
+      "2026-01-16",
+      "2026-01-31",
+      "2026-02-15",
+      "2026-03-02",
+      "2026-03-17",
+      "2026-04-01",
+      "2026-04-16",
+      "2026-05-01",
+      "2026-05-16",
+      "2026-05-31",
+      "2026-06-15",
+      "2026-06-30",
+      "2026-07-15",
+      "2026-07-30",
+      "2026-08-14",
+      "2026-08-29",
+      "2026-09-13",
+      "2026-09-28",
+      "2026-10-13",
+      "2026-10-28",
+      "2026-11-12",
+      "2026-11-27",
+      "2026-12-12"
+    ],
+    "water_level_m": [
+      2148,
+      2148.24,
+      2148.93,
+      2150.03,
+      2151.49,
+      2153.27,
+      2155.34,
+      2157.64,
+      2160.13,
+      2162.77,
+      2165.52,
+      2168.33,
+      2171.17,
+      2173.98,
+      2176.73,
+      2179.37,
+      2181.86,
+      2184.16,
+      2186.23,
+      2188.01,
+      2189.47,
+      2190.57,
+      2191.26,
+      2191.5
+    ],
+    "stress_factors": [
+      0.5,
+      0.5028,
+      0.5107,
+      0.5233,
+      0.5401,
+      0.5606,
+      0.5843,
+      0.6108,
+      0.6394,
+      0.6698,
+      0.7014,
+      0.7337,
+      0.7663,
+      0.7986,
+      0.8302,
+      0.8606,
+      0.8892,
+      0.9157,
+      0.9394,
+      0.9599,
+      0.9767,
+      0.9893,
+      0.9972,
+      1
+    ],
+    "default_interval_ms": 500,
+    "synthetic": true,
+    "description": "Synthetic time series (demo only): element stress = static von Mises x factor(t), rising smoothly (0.50 -> 1.00) with reservoir water level from dead level 2148.0m to normal pool level 2191.5m; 24 steps every 15 days from 2026-01-01."
+  }
+}

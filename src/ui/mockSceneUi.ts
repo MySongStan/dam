@@ -2,6 +2,7 @@ import { reactive } from 'vue'
 import { drawDownstreamChart } from '../lib/DownstreamFloodChart'
 import { FLOOD_PRESETS, inflowAt, type RoutingSample } from '../lib/FloodRouting'
 import { ROUTING_CHART_COLORS, drawRoutingChart } from '../lib/FloodRoutingChart'
+import { DEFAULT_TIME_OF_DAY, dayOfYear, daysInYear } from '../lib/SiteTime'
 import type { SceneUi, SceneUiState } from './SceneUi'
 
 /**
@@ -9,8 +10,29 @@ import type { SceneUi, SceneUiState } from './SceneUi'
  * actions as the real one, moved along by a timer with made-up numbers, and
  * the two charts drawn by the scene's own chart code.
  */
+/** Local Z-up extents (metres) of the 2 m solid; mirrors DAM_FE_SOLID_2M_LOCAL_SIZE. */
+const DAM_FE_2M_CUT_EXTENTS = { x: 658, y: 542, z: 120 } as const
+
+/** Mirrors the synthetic `time_series` block of public/models/dam_fe_solid_2m/dam_web_meta.json. */
+const DAM_FE_TS_TIMES = [
+  '2026-01-01', '2026-01-16', '2026-01-31', '2026-02-15', '2026-03-02', '2026-03-17',
+  '2026-04-01', '2026-04-16', '2026-05-01', '2026-05-16', '2026-05-31', '2026-06-15',
+  '2026-06-30', '2026-07-15', '2026-07-30', '2026-08-14', '2026-08-29', '2026-09-13',
+  '2026-09-28', '2026-10-13', '2026-10-28', '2026-11-12', '2026-11-27', '2026-12-12'
+]
+const DAM_FE_TS_WATER_LEVELS_M = [
+  2148.0, 2148.24, 2148.93, 2150.03, 2151.49, 2153.27, 2155.34, 2157.64,
+  2160.13, 2162.77, 2165.52, 2168.33, 2171.17, 2173.98, 2176.73, 2179.37,
+  2181.86, 2184.16, 2186.23, 2188.01, 2189.47, 2190.57, 2191.26, 2191.5
+]
+
 export function createMockSceneUi(): SceneUi {
   const BASE = 2068
+  const today = new Date()
+  const todayYear = today.getFullYear()
+  const todayDay = dayOfYear(today)
+  const todaySeason =
+    ['winter', 'spring', 'summer', 'autumn'][Math.floor(((todayDay + 31) % 365) / 91.25)] ?? 'winter'
   const GAUGE = [
     { id: 'dead', name: '死水位', elevation: 2081, color: '#90a4ae' },
     { id: 'floodLimit', name: '汛限水位', elevation: 2100, color: '#4fc3f7' },
@@ -21,7 +43,7 @@ export function createMockSceneUi(): SceneUi {
   ]
   const state: SceneUiState = reactive<SceneUiState>({
     ready: true,
-    time: { hour: 17, day: 317, daysInYear: 365, year: 2026, night: false },
+    time: { hour: DEFAULT_TIME_OF_DAY, day: todayDay, daysInYear: daysInYear(todayYear), year: todayYear, night: false },
     weather: {
       kind: 'clear',
       kinds: [
@@ -33,7 +55,7 @@ export function createMockSceneUi(): SceneUi {
       ]
     },
     season: {
-      id: 'autumn',
+      id: todaySeason,
       options: [
         { id: 'spring', label: '春' },
         { id: 'summer', label: '夏' },
@@ -68,7 +90,7 @@ export function createMockSceneUi(): SceneUi {
         { color: '#3a7ba6', label: '20 – 40 m' },
         { color: '#33608f', label: '40 m 以上' }
       ],
-      gaugeShown: true,
+      gaugeShown: false,
       levels: GAUGE.map((level) => ({ ...level, delta: BASE + 32 - level.elevation }))
     },
     spillway: { open: false, openingPct: 0, gatePct: 0, discharge: 0, head: 0, velocity: 0, regime: '关闭' },
@@ -130,11 +152,17 @@ export function createMockSceneUi(): SceneUi {
     tower: { layerCount: 7, shown: 7, playing: false },
     damFe: {
       mode: 'original',
+      dataset: 'shell1m',
+      loadedDataset: null,
       shown: false,
       loading: false,
       progress: 0,
+      stage: '',
       error: null,
       cellCount: 0,
+      nodeCount: 0,
+      voxelSizeM: 1,
+      localSize: [658, 541, 120],
       view: 'stress',
       deform: true,
       deformScale: 100,
@@ -146,7 +174,23 @@ export function createMockSceneUi(): SceneUi {
         { label: '0.89', color: '#1fc07a' },
         { label: '1.77', color: '#ffd93b' },
         { label: '2.66 MPa', color: '#e6392f' }
-      ]
+      ],
+      cut: false,
+      cutAxis: 'x',
+      cutPositionM: 329,
+      cutFlipped: false,
+      timeSeries: false,
+      timeSeriesPlaying: false,
+      timeSeriesStep: 0,
+      timeSeriesSteps: 24,
+      timeSeriesTimes: DAM_FE_TS_TIMES,
+      timeSeriesWaterLevelsM: DAM_FE_TS_WATER_LEVELS_M,
+      timeSeriesSpeed: 1,
+      timeSeriesLoop: true,
+      timeSeriesIntervalMs: 500,
+      timeSeriesLoading: false,
+      timeSeriesProgress: 0,
+      timeSeriesError: null
     },
     views: [
       { id: 'overview', label: '全景' },
@@ -160,7 +204,11 @@ export function createMockSceneUi(): SceneUi {
   let routingCanvas: HTMLCanvasElement | null = null
   let downstreamCanvas: HTMLCanvasElement | null = null
   let samples: RoutingSample[] = []
-  let hourBeforeNight = 17
+  let hourBeforeNight = DEFAULT_TIME_OF_DAY
+  /** Mock lazy time-series state: loaded flag, load timer token and playback accumulator. */
+  let tsLoaded = false
+  let tsLoadTimer = 0
+  let tsElapsedMs = 0
 
   const preset = () => FLOOD_PRESETS.find((item) => item.id === state.routing.presetId) ?? FLOOD_PRESETS[0]
 
@@ -256,6 +304,35 @@ export function createMockSceneUi(): SceneUi {
     if (tower.playing) {
       tower.shown = Math.min(tower.shown + (Math.random() < 0.25 ? 1 : 0), tower.layerCount)
       if (tower.shown >= tower.layerCount) tower.playing = false
+    }
+
+    const fe = state.damFe
+    if (fe.timeSeries && fe.timeSeriesPlaying && !fe.timeSeriesLoading && !fe.timeSeriesError && fe.timeSeriesSteps > 0) {
+      const interval = Math.max(50, fe.timeSeriesIntervalMs / Math.max(0.1, fe.timeSeriesSpeed))
+      tsElapsedMs += STEP * 1000
+      let changed = false
+      while (tsElapsedMs >= interval) {
+        tsElapsedMs -= interval
+        let next = fe.timeSeriesStep + 1
+        if (next >= fe.timeSeriesSteps) {
+          if (fe.timeSeriesLoop) next = 0
+          else {
+            next = fe.timeSeriesSteps - 1
+            fe.timeSeriesPlaying = false
+            tsElapsedMs = 0
+            if (next !== fe.timeSeriesStep) {
+              fe.timeSeriesStep = next
+              changed = true
+            }
+            break
+          }
+        }
+        if (next !== fe.timeSeriesStep) {
+          fe.timeSeriesStep = next
+          changed = true
+        }
+      }
+      if (changed && fe.timeSeriesLoop) tsElapsedMs = tsElapsedMs % interval
     }
 
     if (state.downstream.shown && state.downstream.source === 'linked') refreshDownstream()
@@ -451,6 +528,8 @@ export function createMockSceneUi(): SceneUi {
           fe.loading = false
           fe.progress = 0
           fe.error = null
+          fe.timeSeriesPlaying = false
+          tsElapsedMs = 0
           return
         }
         if (fe.mode === 'voxel' && fe.shown) return
@@ -462,30 +541,171 @@ export function createMockSceneUi(): SceneUi {
         }
         fe.loading = true
         fe.progress = 0.1
+        const dataset = fe.dataset
         window.setTimeout(() => {
-          if (fe.mode !== 'voxel') return
+          if (fe.mode !== 'voxel' || fe.dataset !== dataset) return
           fe.loading = false
           fe.progress = 1
-          fe.cellCount = 393652
-          fe.maxDisplacementM = 0.030014
+          fe.loadedDataset = dataset
+          if (dataset === 'solid2m') {
+            fe.cellCount = 2012348
+            fe.nodeCount = 2112024
+            fe.voxelSizeM = 2
+            fe.localSize = [658, 542, 120]
+            fe.maxDisplacementM = 0.030265
+            fe.stressMinMPa = 0.014149595983326435
+            fe.stressMaxMPa = 3.5260770320892334
+            fe.stressLegend = [
+              { label: '0.014', color: '#2c5be6' },
+              { label: '1.18', color: '#1fc07a' },
+              { label: '2.35', color: '#ffd93b' },
+              { label: '3.53 MPa', color: '#e6392f' }
+            ]
+            fe.timeSeriesSteps = DAM_FE_TS_TIMES.length
+            fe.timeSeriesTimes = DAM_FE_TS_TIMES
+            fe.timeSeriesWaterLevelsM = DAM_FE_TS_WATER_LEVELS_M
+            fe.timeSeriesIntervalMs = 500
+          } else {
+            fe.cellCount = 393652
+            fe.nodeCount = 821826
+            fe.voxelSizeM = 1
+            fe.localSize = [658, 541, 120]
+            fe.maxDisplacementM = 0.030014
+          }
           fe.shown = true
         }, 900)
+      },
+      setDamFeDataset(dataset) {
+        const fe = state.damFe
+        if (dataset !== 'shell1m' && dataset !== 'solid2m') return
+        if (fe.dataset === dataset) return
+        fe.dataset = dataset
+        fe.error = null
+        fe.loadedDataset = null
+        fe.cellCount = 0
+        fe.nodeCount = 0
+        fe.voxelSizeM = dataset === 'solid2m' ? 2 : 1
+        fe.localSize = [0, 0, 0]
+        fe.shown = false
+        // Time series belongs to the 2 m solid: switching datasets stops and resets it.
+        tsLoadTimer += 1
+        tsLoaded = false
+        tsElapsedMs = 0
+        fe.timeSeries = false
+        fe.timeSeriesPlaying = false
+        fe.timeSeriesStep = 0
+        fe.timeSeriesSteps = 0
+        fe.timeSeriesTimes = []
+        fe.timeSeriesWaterLevelsM = []
+        fe.timeSeriesIntervalMs = 500
+        fe.timeSeriesLoading = false
+        fe.timeSeriesProgress = 0
+        fe.timeSeriesError = null
+        if (fe.mode === 'voxel') {
+          fe.mode = 'original'
+          this.setDamFeMode('voxel')
+        }
       },
       retryDamFe() {
         const fe = state.damFe
         fe.cellCount = 0
+        fe.loadedDataset = null
         fe.error = null
         fe.mode = 'original'
         this.setDamFeMode('voxel')
       },
       setDamFeView(view) {
-        state.damFe.view = view
+        state.damFe.view = view === 'plain' ? 'plain' : view === 'wireframe' ? 'wireframe' : 'stress'
       },
       setDamFeDeform(value) {
         state.damFe.deform = value
       },
       setDamFeDeformScale(scale) {
         state.damFe.deformScale = clamp(Math.round(scale), 0, 300)
+      },
+      setDamFeCut(value) {
+        state.damFe.cut = value
+      },
+      setDamFeCutAxis(axis) {
+        if (axis !== 'x' && axis !== 'y' && axis !== 'z') return
+        const fe = state.damFe
+        fe.cutAxis = axis
+        const max = DAM_FE_2M_CUT_EXTENTS[axis]
+        if (fe.cutPositionM > max) fe.cutPositionM = Math.round(max / 2)
+      },
+      setDamFeCutPosition(positionM) {
+        const fe = state.damFe
+        const max = DAM_FE_2M_CUT_EXTENTS[fe.cutAxis]
+        fe.cutPositionM = clamp(Number.isFinite(positionM) ? positionM : 0, 0, max)
+      },
+      flipDamFeCut() {
+        state.damFe.cutFlipped = !state.damFe.cutFlipped
+      },
+      setDamFeTimeSeries(value) {
+        const fe = state.damFe
+        if (fe.dataset !== 'solid2m' || fe.loadedDataset !== 'solid2m') return
+        if (value === fe.timeSeries) return
+        fe.timeSeries = value
+        fe.timeSeriesPlaying = false
+        tsElapsedMs = 0
+        if (!value) {
+          tsLoadTimer += 1
+          fe.timeSeriesLoading = false
+          fe.timeSeriesProgress = 0
+          fe.timeSeriesError = null
+          return
+        }
+        fe.timeSeriesStep = 0
+        fe.timeSeriesError = null
+        if (tsLoaded) return
+        fe.timeSeriesLoading = true
+        fe.timeSeriesProgress = 0
+        const token = ++tsLoadTimer
+        window.setTimeout(() => {
+          if (token !== tsLoadTimer || !fe.timeSeries || fe.dataset !== 'solid2m') return
+          tsLoaded = true
+          fe.timeSeriesLoading = false
+          fe.timeSeriesProgress = 1
+        }, 450)
+      },
+      playDamFeTimeSeries() {
+        const fe = state.damFe
+        if (!fe.timeSeries || fe.timeSeriesLoading || fe.timeSeriesError || fe.timeSeriesSteps <= 0) return
+        if (!fe.timeSeriesLoop && fe.timeSeriesStep >= fe.timeSeriesSteps - 1) fe.timeSeriesStep = 0
+        fe.timeSeriesPlaying = true
+        tsElapsedMs = 0
+      },
+      pauseDamFeTimeSeries() {
+        state.damFe.timeSeriesPlaying = false
+        tsElapsedMs = 0
+      },
+      setDamFeTimeSeriesStep(step) {
+        const fe = state.damFe
+        if (!fe.timeSeries || fe.timeSeriesSteps <= 0) return
+        fe.timeSeriesStep = clamp(Math.round(step), 0, fe.timeSeriesSteps - 1)
+        fe.timeSeriesPlaying = false
+        tsElapsedMs = 0
+      },
+      setDamFeTimeSeriesSpeed(speed) {
+        if (speed === 0.5 || speed === 1 || speed === 2) state.damFe.timeSeriesSpeed = speed
+      },
+      setDamFeTimeSeriesLoop(value) {
+        state.damFe.timeSeriesLoop = value
+      },
+      retryDamFeTimeSeries() {
+        const fe = state.damFe
+        if (!fe.timeSeries || fe.dataset !== 'solid2m') return
+        fe.timeSeriesError = null
+        if (tsLoaded) return
+        fe.timeSeriesLoading = true
+        fe.timeSeriesProgress = 0
+        const token = ++tsLoadTimer
+        window.setTimeout(() => {
+          if (token !== tsLoadTimer || !fe.timeSeries || fe.dataset !== 'solid2m') return
+          tsLoaded = true
+          fe.timeSeriesLoading = false
+          fe.timeSeriesProgress = 1
+        }, 450)
       },
       flyToView(id) {
         console.info('[mock] flyToView', id)

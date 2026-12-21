@@ -104,6 +104,12 @@ export interface ReservoirWaterOptions {
    * skipped and the water reads "far" everywhere.
    */
   reversedDepth?: boolean
+  /**
+   * The scene pass renders with a stencil buffer, so its depth texture is a
+   * depth+stencil format (`depth32float-stencil8` when reversed). The copy the
+   * water reads must match that format too, or it is skipped the same way.
+   */
+  stencilBuffer?: boolean
 }
 
 export interface ReservoirWaterParams {
@@ -807,8 +813,14 @@ export function createReservoirWater(options: ReservoirWaterOptions): ReservoirW
   }
 
   // The scene without the water, which is drawn after everything solid.
+  // Its format must mirror what the scene pass's render target picks.
   const sceneDepthTexture = new THREE.DepthTexture(1, 1)
-  if (options.reversedDepth) sceneDepthTexture.type = THREE.FloatType
+  if (options.stencilBuffer) {
+    sceneDepthTexture.format = THREE.DepthStencilFormat
+    sceneDepthTexture.type = options.reversedDepth ? THREE.FloatType : THREE.UnsignedInt248Type
+  } else if (options.reversedDepth) {
+    sceneDepthTexture.type = THREE.FloatType
+  }
   // The third argument (own depth texture) exists at runtime; the typings stop at two.
   const sceneDepth: ShaderNode = (
     viewportDepthTexture as unknown as (uv: unknown, level: null, depth: THREE.DepthTexture) => ShaderNode

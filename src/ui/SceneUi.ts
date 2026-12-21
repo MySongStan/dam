@@ -34,8 +34,12 @@ export type UiViewId = 'overview' | 'dam' | 'spillway' | 'tower' | 'downstream'
 
 /** Which model stands in for the dam: the original GLB or the voxel FE view. */
 export type DamFeMode = 'original' | 'voxel'
-/** What the voxel FE view shows: plain concrete voxels or the von Mises stress map. */
-export type DamFeView = 'plain' | 'stress'
+/** What the voxel FE view shows: plain concrete voxels, the von Mises stress map, or wireframe edges only. */
+export type DamFeView = 'plain' | 'stress' | 'wireframe'
+/** FE dataset: the 1 m surface shell or the 2 m solid fill. */
+export type DamFeDataset = 'shell1m' | 'solid2m'
+/** Section-cut plane axis in the FE model's local Z-up frame. */
+export type DamFeCutAxis = 'x' | 'y' | 'z'
 
 export interface SceneUiState {
   /** False while the scene loads and during the opening flight: the interface stays hidden. */
@@ -197,16 +201,28 @@ export interface SceneUiState {
   damFe: {
     /** What the switch asks to show. */
     mode: DamFeMode
+    /** Which FE dataset is selected (1 m shell by default). */
+    dataset: DamFeDataset
+    /** The dataset currently held by the loaded FE layer, or null. */
+    loadedDataset: DamFeDataset | null
     /** The voxel FE layer is actually drawn (the original dam is hidden). */
     shown: boolean
     loading: boolean
     /** 0..1 while loading. */
     progress: number
+    /** Short loading stage label. */
+    stage: string
     /** Load failure text, or null. */
     error: string | null
-    /** Number of voxel elements once loaded. */
+    /** Number of FE elements once loaded. */
     cellCount: number
-    /** Plain voxels or the von Mises stress cloud. */
+    /** Number of FE nodes once loaded (0 if the dataset does not report it). */
+    nodeCount: number
+    /** Element size of the loaded dataset, metres. */
+    voxelSizeM: number
+    /** Local bounding box size of the loaded dataset, metres. */
+    localSize: [number, number, number]
+    /** Plain voxels, the von Mises stress cloud, or wireframe edges only. */
     view: DamFeView
     /** Deformation display on/off; switching it off resets the voxels. */
     deform: boolean
@@ -219,6 +235,38 @@ export interface SceneUiState {
     stressMaxMPa: number
     /** Colour classes of the stress ramp (blue → green → yellow → red). */
     stressLegend: UiLegendClass[]
+    /** Section cut on/off; only the 2 m solid has an internal field to cut. */
+    cut: boolean
+    /** Cut plane axis (local Z-up coordinates). */
+    cutAxis: DamFeCutAxis
+    /** Cut plane position along `cutAxis`, metres. */
+    cutPositionM: number
+    /** Keep the high side of the plane instead of the low side. */
+    cutFlipped: boolean
+    /** Synthetic stress time-series animation on/off (2 m solid only). */
+    timeSeries: boolean
+    /** The time series is advancing by itself. */
+    timeSeriesPlaying: boolean
+    /** Current time step, 0-based. */
+    timeSeriesStep: number
+    /** Number of time steps (0 until the 2 m metadata is read). */
+    timeSeriesSteps: number
+    /** Step timestamps ("2026-01-01" …), one per step. */
+    timeSeriesTimes: string[]
+    /** Reservoir water elevation per step, metres (absolute). */
+    timeSeriesWaterLevelsM: number[]
+    /** Playback speed multiplier: 0.5, 1 (default, 500 ms/step) or 2. */
+    timeSeriesSpeed: number
+    /** Wrap from the last step back to the first. */
+    timeSeriesLoop: boolean
+    /** Interval at 1× speed, milliseconds (from the time-series metadata). */
+    timeSeriesIntervalMs: number
+    /** Lazy time-series file is being downloaded. */
+    timeSeriesLoading: boolean
+    /** 0..1 while downloading the time-series file. */
+    timeSeriesProgress: number
+    /** Time-series load failure text, or null. */
+    timeSeriesError: string | null
   }
 
   views: Array<UiOption<UiViewId>>
@@ -281,12 +329,33 @@ export interface SceneUiActions {
 
   /** Switches the dam between the original GLB and the voxel FE view (loads data on first use). */
   setDamFeMode(mode: DamFeMode): void
+  /** Selects the FE dataset (1 m surface shell or 2 m solid); loads it when the FE view is on. */
+  setDamFeDataset(dataset: DamFeDataset): void
   /** Tries the voxel FE load again after a failure. */
   retryDamFe(): void
   setDamFeView(view: DamFeView): void
   setDamFeDeform(value: boolean): void
   /** 0..300 */
   setDamFeDeformScale(scale: number): void
+  /** Section cut on/off (only supported by the 2 m solid dataset). */
+  setDamFeCut(value: boolean): void
+  setDamFeCutAxis(axis: DamFeCutAxis): void
+  /** Cut plane position along the axis, metres. */
+  setDamFeCutPosition(positionM: number): void
+  /** Swap which side of the cut plane is kept. */
+  flipDamFeCut(): void
+  /** Turns the 2 m stress/water-level time series on (loads its file lazily) or off. */
+  setDamFeTimeSeries(value: boolean): void
+  /** Starts or resumes playback from the current step. */
+  playDamFeTimeSeries(): void
+  pauseDamFeTimeSeries(): void
+  /** Jump to a step (0..steps-1); scrubbing pauses playback. */
+  setDamFeTimeSeriesStep(step: number): void
+  /** Playback speed multiplier: 0.5, 1 or 2. */
+  setDamFeTimeSeriesSpeed(speed: number): void
+  setDamFeTimeSeriesLoop(value: boolean): void
+  /** Retries the lazy time-series download after a failure. */
+  retryDamFeTimeSeries(): void
 
   flyToView(id: UiViewId): void
 }

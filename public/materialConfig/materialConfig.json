@@ -250,7 +250,7 @@
         "material": "Standard_20"
       },
       "patch": {
-        "color": "#bdb6a8",
+        "color": "#e4ded3",
         "roughness": 0.92,
         "metalness": 0,
         "emissive": "#000000",

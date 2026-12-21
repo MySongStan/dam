@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { SceneUi } from '../SceneUi'
-import { clock, fixed, monthDay, moonName, whole } from '../format'
+import { clock, fixed, hourPeriod, monthDay, moonName, whole } from '../format'
+import { timeBandGradient } from '../../lib/SunColorRamp'
 import { hasIcon } from '../controls/UiIcon.vue'
 import UiPanel from '../controls/UiPanel.vue'
 import UiSegmented from '../controls/UiSegmented.vue'
 import UiSlider from '../controls/UiSlider.vue'
 import UiSwitch from '../controls/UiSwitch.vue'
+import UiTimeBand from '../controls/UiTimeBand.vue'
 
 const props = defineProps<{ ui: SceneUi }>()
 defineEmits<{ close: [] }>()
@@ -21,6 +23,9 @@ const HOURS = [
   { id: 21, label: '夜晚', title: '21:00' }
 ]
 const hourPreset = computed(() => HOURS.find((item) => Math.abs(item.id - state.time.hour) < 0.05)?.id ?? null)
+/** The day's sunlight colours at the site for the date the scene stands on. */
+const sunBand = computed(() => timeBandGradient(state.time.year, state.time.day))
+const timeText = computed(() => `${clock(state.time.hour)} ${hourPeriod(state.time.hour)}`)
 
 const weatherOptions = computed(() =>
   state.weather.kinds.map((kind) => ({ id: kind.id, label: kind.label, icon: hasIcon(kind.id) ? kind.id : undefined }))
@@ -53,15 +58,18 @@ const moon = computed(() => {
       <div class="ui-field">
         <div class="ui-field__head">
           <span>时刻<template v-if="state.time.night"> · 夜景中</template></span>
-          <span class="ui-set__big">{{ clock(state.time.hour) }}</span>
+          <span class="ui-set__big">
+            {{ clock(state.time.hour) }}<small class="ui-set__period">{{ hourPeriod(state.time.hour) }}</small>
+          </span>
         </div>
-        <UiSlider
+        <UiTimeBand
           :model-value="state.time.hour"
           :min="0"
           :max="24"
           :step="0.1"
           label="时刻"
-          :value-text="clock(state.time.hour)"
+          :value-text="timeText"
+          :gradient="sunBand"
           @update:model-value="(value) => actions.setHour(value)"
         />
       </div>
@@ -194,10 +202,20 @@ const moon = computed(() => {
 
 <style>
 .ui-set__big {
+  display: inline-flex;
+  align-items: baseline;
   font-size: 20px;
   font-weight: 600;
   line-height: 1.1;
   color: var(--ui-text);
+}
+
+.ui-set__period {
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--ui-text-2);
 }
 
 .ui-moon {

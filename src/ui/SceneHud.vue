@@ -96,7 +96,24 @@ const downstreamLegend = computed(
   () => state.downstream.shown && state.downstream.depth && state.downstream.depthClasses.length > 0
 )
 const damFeStressLegend = computed(
-  () => state.damFe.shown && state.damFe.view === 'stress' && state.damFe.stressLegend.length > 0
+  () =>
+    state.damFe.shown &&
+    (state.damFe.view === 'stress' || state.damFe.view === 'wireframe') &&
+    state.damFe.stressLegend.length > 0
+)
+const damFeTimeSeriesShown = computed(
+  () =>
+    state.damFe.shown &&
+    state.damFe.timeSeries &&
+    state.damFe.timeSeriesSteps > 0 &&
+    !state.damFe.timeSeriesLoading &&
+    !state.damFe.timeSeriesError
+)
+const damFeTimeSeriesDate = computed(
+  () => state.damFe.timeSeriesTimes[state.damFe.timeSeriesStep] ?? ''
+)
+const damFeTimeSeriesWater = computed(
+  () => state.damFe.timeSeriesWaterLevelsM[state.damFe.timeSeriesStep] ?? null
 )
 
 function onKeydown(event: KeyboardEvent) {
@@ -253,15 +270,24 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             :classes="state.damFe.stressLegend"
           />
           <div v-if="state.damFe.shown" key="damfe-info" class="ui-legend ui-glass ui-fe-legend" role="note">
-            <div class="ui-legend__title">坝体体素有限元 <em>模拟数据</em></div>
+            <div class="ui-legend__title">
+              坝体{{ state.damFe.dataset === 'solid2m' ? '实体' : '体素' }}有限元 <em>模拟数据</em>
+            </div>
             <div class="ui-legend__line">
-              1 m 体素 · {{ whole(state.damFe.cellCount) }} 单元 · {{ state.damFe.view === 'stress' ? '应力云图' : '普通体素' }}
+              {{ state.damFe.dataset === 'solid2m' ? '2 m 实体' : '1 m 表面壳' }} ·
+              {{ whole(state.damFe.cellCount) }} 单元 · {{ whole(state.damFe.nodeCount) }} 节点 ·
+              {{ state.damFe.view === 'stress' ? '应力云图' : state.damFe.view === 'wireframe' ? '线框' : '普通体素' }}
             </div>
             <div v-if="state.damFe.deform" class="ui-legend__line">
               变形放大 ×{{ whole(state.damFe.deformScale) }} · 显示最大位移
               {{ fixed(state.damFe.maxDisplacementM * state.damFe.deformScale, 2) }} m
             </div>
-            <div v-else class="ui-legend__line">变形已关闭 · 体素已复位</div>
+            <div v-else class="ui-legend__line">变形已关闭 · {{ state.damFe.dataset === 'solid2m' ? '实体' : '体素' }}已复位</div>
+            <div v-if="damFeTimeSeriesShown" class="ui-legend__line" data-role="damfe-ts-legend">
+              时间序列 {{ state.damFe.timeSeriesStep + 1 }}/{{ state.damFe.timeSeriesSteps }} ·
+              {{ damFeTimeSeriesDate }} · 模拟水位 {{ fixed(damFeTimeSeriesWater, 1) }} m
+              {{ state.damFe.timeSeriesPlaying ? ' · 播放中' : '' }}
+            </div>
           </div>
           <div v-if="state.damFe.error" key="damfe-error" class="ui-note ui-note--red ui-glass ui-fe-alert" role="alert">
             <UiIcon name="warn" :size="16" />

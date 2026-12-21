@@ -257,7 +257,7 @@ export interface SpillwaySprayHandle {
 export function createSpillwaySpray(
   layout: SpillwayLayout,
   state: SpillwayState,
-  options: { renderOrder: number }
+  options: { renderOrder: number; reversedDepth?: boolean; stencilBuffer?: boolean }
 ): SpillwaySprayHandle {
   const object = new THREE.Group()
   object.name = 'SpillwaySpray'
@@ -330,8 +330,15 @@ export function createSpillwaySpray(
 
   // --- The scene behind the mist ----------------------------------------------
   // A copy of the depth buffer as it is when the first puff is drawn: one node
-  // for all the layers, so that it is copied once.
+  // for all the layers, so that it is copied once. Its format must mirror what
+  // the scene pass's render target picks (stencil buffer / reversed depth).
   const sceneDepthTexture = new THREE.DepthTexture(1, 1)
+  if (options.stencilBuffer) {
+    sceneDepthTexture.format = THREE.DepthStencilFormat
+    sceneDepthTexture.type = options.reversedDepth ? THREE.FloatType : THREE.UnsignedInt248Type
+  } else if (options.reversedDepth) {
+    sceneDepthTexture.type = THREE.FloatType
+  }
   // The third argument (own depth texture) exists at runtime; the typings stop at two.
   const sceneDepth: ShaderNode = (
     viewportDepthTexture as unknown as (uv: unknown, level: null, depth: THREE.DepthTexture) => ShaderNode
@@ -340,10 +347,8 @@ export function createSpillwaySpray(
   const depthSampleToViewZ = Fn(
     (
       [depth]: [ShaderNode],
-      builder: { renderer: { logarithmicDepthBuffer?: boolean; reversedDepthBuffer?: boolean } }
+      builder: { renderer: { logarithmicDepthBuffer?: boolean } }
     ) => {
-      // The copy must have the format of the buffer it is taken from.
-      if (builder.renderer.reversedDepthBuffer === true) sceneDepthTexture.type = THREE.FloatType
       if (builder.renderer.logarithmicDepthBuffer === true) {
         return logarithmicDepthToViewZ(depth, cameraNear, cameraFar)
       }
